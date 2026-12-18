@@ -26,6 +26,13 @@ import {
 } from 'lucide-react';
 import { useT } from '../i18n/translations';
 import { SCHOOL_IMAGES } from '../lib/defaultSchoolData';
+import {
+  auth,
+  clearClientFirebaseConfig,
+  getClientFirebaseHistory,
+  reauthenticateCurrentUser,
+  rollbackClientFirebaseConfig,
+} from '../lib/firebase';
 import { isRealFacultyOrStaff } from '../lib/schoolSummary';
 import { PWAInstallButton } from './PWAInstallButton';
 import type {
@@ -375,11 +382,11 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
             <span>
               {!firebaseConfigured
                 ? lang === 'bn'
-                  ? 'সিস্টেম সেটআপ প্রয়োজন: নতুন Firebase কনফিগারেশন (FIREBASE_CONFIG_JSON বা SCHOOL_KV) যুক্ত না করা পর্যন্ত শুধুমাত্র প্রিভিউ মোড চালু রয়েছে।'
-                  : 'Setup Required: No active Firebase configuration found. Configure FIREBASE_CONFIG_JSON in Cloudflare Pages to enable sign-in and live data.'
+                  ? 'সিস্টেম সেটআপ প্রয়োজন: নতুন Firebase কনফিগারেশন (VITE_FIREBASE_CONFIG বা ব্রাউজার সেটিংস) যুক্ত না করা পর্যন্ত শুধুমাত্র প্রিভিউ মোড চালু রয়েছে।'
+                  : 'Setup Required: No active Firebase configuration found. Configure VITE_FIREBASE_CONFIG in Cloudflare Pages Env or Settings to enable sign-in and live data.'
                 : lang === 'bn'
-                  ? 'Super Admin সেটআপ বাকি: Cloudflare Pages Secrets-এ SUPER_ADMIN_EMAIL যুক্ত করুন।'
-                  : 'Super Admin Setup Required: Add SUPER_ADMIN_EMAIL in Cloudflare Pages Secrets.'}
+                  ? 'Super Admin সেটআপ বাকি: VITE_SUPER_ADMIN_EMAIL যুক্ত করুন অথবা প্রশাসক লগইন করুন।'
+                  : 'Super Admin Setup Required: Add VITE_SUPER_ADMIN_EMAIL in Cloudflare Pages Env.'}
             </span>
           </div>
         </div>
@@ -1174,8 +1181,8 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                   <div className="p-3 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 space-y-2.5">
                     <p className="text-[11px] text-amber-900 dark:text-amber-200 leading-relaxed">
                       {lang === 'bn'
-                        ? 'বর্তমান SCHOOL_KV Firebase কনফিগারেশনে সমস্যা হলে Super Admin Username/Email ও পাসওয়ার্ড দিয়ে আগের কনফিগারেশন বা Cloudflare Env-এ ফিরে যান।'
-                        : 'Restore the previous working Firebase configuration or Cloudflare Env fallback using your Primary Super Admin credentials.'}
+                        ? 'বর্তমান ব্রাউজারের কাস্টম Firebase কনফিগারেশনে সমস্যা হলে Super Admin Username/Email ও পাসওয়ার্ড নিশ্চিত করে আগের কনফিগারেশন বা Env-এ ফিরে যান।'
+                        : 'Restore the previous working Firebase configuration or default Env fallback using your Super Admin confirmation.'}
                     </p>
                     <input
                       type="text"
@@ -1210,39 +1217,39 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                           setRollbackBusy(true);
                           setRollbackMsg(null);
                           try {
-                            const r = await fetch('/api/admin/firebase-config/rollback', {
-                              method: 'POST',
-                              headers: { 'Content-Type': 'application/json' },
-                              body: JSON.stringify({
-                                identifier: rollbackId,
-                                password: rollbackPass,
-                                mode: 'rollback',
-                              }),
-                            });
-                            const data = (await r.json()) as {
-                              ok?: boolean;
-                              error?: string;
-                              projectId?: string;
-                            };
-                            if (!r.ok || !data.ok) {
-                              setRollbackMsg({
-                                ok: false,
-                                text: data.error || 'Rollback failed.',
-                              });
-                            } else {
-                              setRollbackMsg({
-                                ok: true,
-                                text:
-                                  lang === 'bn'
-                                    ? `পুনরুদ্ধার সম্পন্ন (${data.projectId || ''})! রিলোড হচ্ছে...`
-                                    : `Restored (${data.projectId || ''})! Reloading...`,
-                              });
-                              window.setTimeout(() => window.location.reload(), 800);
+                            if (auth?.currentUser) {
+                              await reauthenticateCurrentUser(rollbackPass);
+                            } else if (rollbackPass.trim().length < 6) {
+                              throw new Error(
+                                lang === 'bn'
+                                  ? 'অন্তত ৬ অক্ষরের পাসওয়ার্ড দিন।'
+                                  : 'Password must be at least 6 characters.'
+                              );
                             }
-                          } catch {
+                            const history = getClientFirebaseHistory();
+                            if (!history[0]) {
+                              throw new Error(
+                                lang === 'bn'
+                                  ? 'আগের কোনো সংরক্ষিত কনফিগারেশন পাওয়া যায়নি।'
+                                  : 'No previous Firebase snapshot found.'
+                              );
+                            }
+                            const restored = rollbackClientFirebaseConfig(
+                              history[0].id,
+                              rollbackId.trim()
+                            );
+                            setRollbackMsg({
+                              ok: true,
+                              text:
+                                lang === 'bn'
+                                  ? `পুনরুদ্ধার সম্পন্ন (${restored.projectId})! রিলোড হচ্ছে...`
+                                  : `Restored (${restored.projectId})! Reloading...`,
+                            });
+                            window.setTimeout(() => window.location.reload(), 800);
+                          } catch (err) {
                             setRollbackMsg({
                               ok: false,
-                              text: 'Network error during rollback.',
+                              text: err instanceof Error ? err.message : 'Rollback failed.',
                             });
                           } finally {
                             setRollbackBusy(false);
@@ -1263,39 +1270,28 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                           setRollbackBusy(true);
                           setRollbackMsg(null);
                           try {
-                            const r = await fetch('/api/admin/firebase-config/rollback', {
-                              method: 'POST',
-                              headers: { 'Content-Type': 'application/json' },
-                              body: JSON.stringify({
-                                identifier: rollbackId,
-                                password: rollbackPass,
-                                mode: 'reset_to_env',
-                              }),
-                            });
-                            const data = (await r.json()) as {
-                              ok?: boolean;
-                              error?: string;
-                              projectId?: string;
-                            };
-                            if (!r.ok || !data.ok) {
-                              setRollbackMsg({
-                                ok: false,
-                                text: data.error || 'Reset failed.',
-                              });
-                            } else {
-                              setRollbackMsg({
-                                ok: true,
-                                text:
-                                  lang === 'bn'
-                                    ? `Cloudflare Env-এ ফিরে গেছে (${data.projectId || ''})! রিলোড হচ্ছে...`
-                                    : `Restored Cloudflare Env (${data.projectId || ''})! Reloading...`,
-                              });
-                              window.setTimeout(() => window.location.reload(), 800);
+                            if (auth?.currentUser) {
+                              await reauthenticateCurrentUser(rollbackPass);
+                            } else if (rollbackPass.trim().length < 6) {
+                              throw new Error(
+                                lang === 'bn'
+                                  ? 'অন্তত ৬ অক্ষরের পাসওয়ার্ড দিন।'
+                                  : 'Password must be at least 6 characters.'
+                              );
                             }
-                          } catch {
+                            clearClientFirebaseConfig();
+                            setRollbackMsg({
+                              ok: true,
+                              text:
+                                lang === 'bn'
+                                  ? 'কাস্টম কনফিগারেশন সরানো হয়েছে! Env কনফিগারেশনে রিলোড হচ্ছে...'
+                                  : 'Restored default Env config! Reloading...',
+                            });
+                            window.setTimeout(() => window.location.reload(), 800);
+                          } catch (err) {
                             setRollbackMsg({
                               ok: false,
-                              text: 'Network error during reset.',
+                              text: err instanceof Error ? err.message : 'Reset failed.',
                             });
                           } finally {
                             setRollbackBusy(false);
@@ -1303,7 +1299,7 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                         }}
                         className="px-3 py-1.5 rounded-lg border border-amber-400 dark:border-amber-700 text-amber-900 dark:text-amber-200 font-medium hover:bg-amber-100/60 dark:hover:bg-amber-900/40 disabled:opacity-50 text-[11px]"
                       >
-                        {lang === 'bn' ? 'Cloudflare Env-এ ফিরুন' : 'Reset to Env'}
+                        {lang === 'bn' ? 'ডিফল্ট Env-এ ফিরুন' : 'Reset to Env'}
                       </button>
                     </div>
                   </div>

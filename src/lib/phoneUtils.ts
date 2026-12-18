@@ -1,6 +1,6 @@
 /**
  * Shared phone sanitization and Bangladesh mobile normalization helpers.
- * Prevents partial placeholders like "+8801" from being stored or sent to WhatsApp.
+ * Prevents partial placeholders like "+8801" from being stored.
  */
 
 export function extractPhoneDigits(raw?: string | null): string {
@@ -35,19 +35,6 @@ export function normalizePhoneForStorage(raw?: string | null, fallback?: string 
   };
 
   return pickValid(raw) || pickValid(fallback) || '';
-}
-
-/**
- * Returns clean E.164 digits (without leading "+") suitable for `wa.me/<digits>` or Meta Cloud API.
- */
-export function toWhatsAppDigits(raw?: string | null, fallback?: string | null): string {
-  const normalized = normalizePhoneForStorage(raw, fallback);
-  const digits = extractPhoneDigits(normalized);
-  if (digits.length < 10 || digits.length > 15) return '';
-  if (digits.startsWith('01') && digits.length === 11) {
-    return `88${digits}`;
-  }
-  return digits;
 }
 
 /**

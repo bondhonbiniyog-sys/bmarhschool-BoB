@@ -1,4 +1,4 @@
-export function normalizeWhatsappDigits(raw?: string | null): string {
+export function normalizePhoneDigits(raw?: string | null): string {
   if (!raw || typeof raw !== 'string') return '';
   let digits = raw.replace(/[^0-9]/g, '');
   if (digits.startsWith('00')) {
@@ -15,18 +15,18 @@ export function normalizeWhatsappDigits(raw?: string | null): string {
   return digits;
 }
 
-export function isValidWhatsappPhone(raw?: string | null): boolean {
-  return normalizeWhatsappDigits(raw).length >= 8;
+export function isValidIntlPhone(raw?: string | null): boolean {
+  return normalizePhoneDigits(raw).length >= 8;
 }
 
-export function formatWhatsappNumber(raw?: string | null): string {
-  const digits = normalizeWhatsappDigits(raw);
+export function formatIntlPhone(raw?: string | null): string {
+  const digits = normalizePhoneDigits(raw);
   return digits ? `+${digits}` : '';
 }
 
 export function pickValidPhone(...candidates: (string | undefined | null)[]): string {
   for (const cand of candidates) {
-    const formatted = formatWhatsappNumber(cand);
+    const formatted = formatIntlPhone(cand);
     if (formatted) return formatted;
   }
   return '';
@@ -38,7 +38,7 @@ export function parsePhoneList(raw?: string | null): string[] {
   const seen = new Set<string>();
   const result: string[] = [];
   for (const part of parts) {
-    const digits = normalizeWhatsappDigits(part);
+    const digits = normalizePhoneDigits(part);
     if (digits && !seen.has(digits)) {
       seen.add(digits);
       result.push(`+${digits}`);

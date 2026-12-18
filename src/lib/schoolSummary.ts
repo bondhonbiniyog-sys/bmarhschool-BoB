@@ -10,7 +10,7 @@ import type {
   TeacherPrivateRecord,
   TeacherPublicProfile,
 } from '../types/school';
-import { getSchoolClassOptions } from './whatsappTemplates';
+import { getSchoolClassOptions } from './schoolTemplates';
 
 const EXCLUDED_FACULTY_ROLES = new Set(['parent', 'scanner']);
 

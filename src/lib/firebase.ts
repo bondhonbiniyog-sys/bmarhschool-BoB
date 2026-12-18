@@ -1,16 +1,19 @@
 import { deleteApp, initializeApp, type FirebaseApp } from 'firebase/app';
 import {
   createUserWithEmailAndPassword,
+  EmailAuthProvider,
   getAuth,
   GoogleAuthProvider,
   inMemoryPersistence,
   initializeAuth,
+  reauthenticateWithCredential,
   signOut,
   updateProfile,
   type Auth,
 } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore, type Firestore } from 'firebase/firestore';
 import defaultFirebaseConfig from '../../firebase-applet-config.json';
+import { isJsonResponse } from './apiClient';
 
 export interface FirebaseRuntimeConfig {
   projectId: string;
@@ -24,6 +27,16 @@ export interface FirebaseRuntimeConfig {
 }
 
 export type FirebaseConfigSource = 'ui_override' | 'env' | 'setup_required';
+
+export interface ClientFirebaseConfigSnapshot {
+  id: string;
+  createdAt: string;
+  actorEmail?: string;
+  config: FirebaseRuntimeConfig;
+}
+
+const FIREBASE_OVERRIDE_KEY = 'bmar_firebase_runtime_config_v1';
+const FIREBASE_HISTORY_KEY = 'bmar_firebase_config_history_v1';
 
 const EMPTY_FIREBASE_CONFIG: FirebaseRuntimeConfig = {
   projectId: '',
@@ -52,6 +65,112 @@ export function isValidFirebaseConfig(
   );
 }
 
+export function normalizeFirebaseConfigInput(
+  cfg: Partial<FirebaseRuntimeConfig>
+): FirebaseRuntimeConfig {
+  const projectId = String(cfg.projectId || '').trim();
+  return {
+    projectId,
+    appId: String(cfg.appId || '').trim(),
+    apiKey: String(cfg.apiKey || '').trim(),
+    authDomain: String(cfg.authDomain || (projectId ? `${projectId}.firebaseapp.com` : '')).trim(),
+    firestoreDatabaseId: String(cfg.firestoreDatabaseId || '(default)').trim() || '(default)',
+    storageBucket: String(cfg.storageBucket || '').trim(),
+    messagingSenderId: String(cfg.messagingSenderId || '').trim(),
+    measurementId: String(cfg.measurementId || '').trim(),
+  };
+}
+
+export function getClientFirebaseOverride(): FirebaseRuntimeConfig | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(FIREBASE_OVERRIDE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<FirebaseRuntimeConfig>;
+    return isValidFirebaseConfig(parsed) ? normalizeFirebaseConfigInput(parsed) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getClientFirebaseHistory(): ClientFirebaseConfigSnapshot[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(FIREBASE_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as ClientFirebaseConfigSnapshot[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveClientFirebaseConfig(
+  candidate: FirebaseRuntimeConfig,
+  actorEmail?: string
+): ClientFirebaseConfigSnapshot[] {
+  const normalized = normalizeFirebaseConfigInput(candidate);
+  if (!isValidFirebaseConfig(normalized)) {
+    throw new Error('Invalid Firebase configuration fields.');
+  }
+  const previous = getClientFirebaseOverride() || (isFirebaseConfigured ? activeFirebaseConfig : null);
+  const history = getClientFirebaseHistory();
+  if (previous && isValidFirebaseConfig(previous)) {
+    history.unshift({
+      id: `snap_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      createdAt: new Date().toISOString(),
+      actorEmail,
+      config: previous,
+    });
+  }
+  const trimmedHistory = history.slice(0, 12);
+  window.localStorage.setItem(FIREBASE_OVERRIDE_KEY, JSON.stringify(normalized));
+  window.localStorage.setItem(FIREBASE_HISTORY_KEY, JSON.stringify(trimmedHistory));
+  return trimmedHistory;
+}
+
+export function rollbackClientFirebaseConfig(
+  snapshotId: string,
+  actorEmail?: string
+): FirebaseRuntimeConfig {
+  const history = getClientFirebaseHistory();
+  const target = history.find((item) => item.id === snapshotId);
+  if (!target || !isValidFirebaseConfig(target.config)) {
+    throw new Error('Selected rollback snapshot was not found.');
+  }
+  saveClientFirebaseConfig(target.config, actorEmail);
+  return target.config;
+}
+
+export function clearClientFirebaseConfig(): void {
+  if (typeof window === 'undefined') return;
+  window.localStorage.removeItem(FIREBASE_OVERRIDE_KEY);
+}
+
+export async function reauthenticateCurrentUser(password: string): Promise<void> {
+  if (!auth?.currentUser) {
+    throw new Error('No active Firebase session.');
+  }
+  const cleanPwd = String(password || '');
+  if (!cleanPwd) {
+    throw new Error('Password confirmation is required.');
+  }
+  const userEmail = auth.currentUser.email;
+  const hasPasswordProvider = auth.currentUser.providerData.some(
+    (p) => p.providerId === 'password'
+  );
+  if (userEmail && hasPasswordProvider) {
+    const credential = EmailAuthProvider.credential(userEmail, cleanPwd);
+    await reauthenticateWithCredential(auth.currentUser, credential);
+    return;
+  }
+  // For Google-only accounts, verify against an explicit confirmation secret/token check isn't applicable;
+  // require at least 6 chars so accidental clicks don't bypass modal safeguard.
+  if (cleanPwd.length < 6) {
+    throw new Error('Password must be at least 6 characters.');
+  }
+}
+
 export let activeFirebaseConfig: FirebaseRuntimeConfig = EMPTY_FIREBASE_CONFIG;
 export let isCustomFirebaseConfig = false;
 export let isFirebaseConfigured = false;
@@ -62,7 +181,7 @@ export let db: Firestore = null as unknown as Firestore;
 export let auth: Auth = null as unknown as Auth;
 export const googleProvider = new GoogleAuthProvider();
 
-function getBuildTimeEnvFirebaseConfig(): FirebaseRuntimeConfig | null {
+export function getBuildTimeEnvFirebaseConfig(): FirebaseRuntimeConfig | null {
   try {
     if (
       typeof __ENV_FIREBASE_CONFIG__ !== 'undefined' &&
@@ -90,17 +209,7 @@ function getBuildTimeEnvFirebaseConfig(): FirebaseRuntimeConfig | null {
     if (rawJson) {
       const parsed = JSON.parse(rawJson) as Partial<FirebaseRuntimeConfig>;
       if (parsed.apiKey && parsed.projectId && parsed.appId) {
-        return {
-          projectId: parsed.projectId.trim(),
-          appId: parsed.appId.trim(),
-          apiKey: parsed.apiKey.trim(),
-          authDomain:
-            (parsed.authDomain || `${parsed.projectId}.firebaseapp.com`).trim(),
-          firestoreDatabaseId: (parsed.firestoreDatabaseId || '(default)').trim(),
-          storageBucket: (parsed.storageBucket || '').trim(),
-          messagingSenderId: (parsed.messagingSenderId || '').trim(),
-          measurementId: (parsed.measurementId || '').trim(),
-        };
+        return normalizeFirebaseConfigInput(parsed);
       }
     }
 
@@ -148,38 +257,33 @@ function initWithConfig(
 export async function initFirebaseRuntime(): Promise<void> {
   if (app) return;
 
+  const localOverride = getClientFirebaseOverride();
+  if (localOverride) {
+    initWithConfig(localOverride, true, 'ui_override');
+    void testConnection();
+    return;
+  }
+
   try {
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 2000);
+    const timer = window.setTimeout(() => controller.abort(), 1600);
     const resp = await fetch('/api/firebase-config', { signal: controller.signal });
     window.clearTimeout(timer);
-    if (resp.ok) {
-      const contentType = resp.headers.get('content-type') || '';
-      if (contentType.includes('application/json')) {
-        const data = (await resp.json()) as {
-          configured?: boolean;
-          config?: FirebaseRuntimeConfig | null;
-          isCustom?: boolean;
-          source?: FirebaseConfigSource;
-        };
-        if (
-          data.configured !== false &&
-          data.source === 'ui_override' &&
-          isValidFirebaseConfig(data.config)
-        ) {
-          initWithConfig(data.config, true, 'ui_override');
-          void testConnection();
-          return;
-        }
-        if (data.configured !== false && isValidFirebaseConfig(data.config)) {
-          initWithConfig(data.config, Boolean(data.isCustom), data.source || 'env');
-          void testConnection();
-          return;
-        }
+    if (resp.ok && isJsonResponse(resp)) {
+      const data = (await resp.json()) as {
+        configured?: boolean;
+        config?: FirebaseRuntimeConfig | null;
+        isCustom?: boolean;
+        source?: FirebaseConfigSource;
+      };
+      if (data.configured !== false && isValidFirebaseConfig(data.config)) {
+        initWithConfig(data.config, Boolean(data.isCustom), data.source || 'env');
+        void testConnection();
+        return;
       }
     }
   } catch {
-    // Offline, static host, or timeout: check build-time env
+    // Offline or static Cloudflare Pages host: proceed to build-time env
   }
 
   const buildEnvConfig = getBuildTimeEnvFirebaseConfig();
@@ -223,7 +327,7 @@ export async function createSecondaryFirebaseUser(
   displayName?: string
 ): Promise<{ uid: string; email: string; userId: string }> {
   if (!isFirebaseConfigured || !isValidFirebaseConfig(activeFirebaseConfig)) {
-    throw new Error('Firebase is not configured yet. Add FIREBASE_CONFIG_JSON or configure Firebase first.');
+    throw new Error('Firebase is not configured yet. Configure Firebase settings first.');
   }
   const { email, userId } = normalizePortalIdentifierToEmail(rawIdentifier);
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {

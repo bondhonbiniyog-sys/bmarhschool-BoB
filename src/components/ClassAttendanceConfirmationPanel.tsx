@@ -11,12 +11,14 @@ import { enqueueOfflineOperation } from '../lib/offlineSync';
 import { pickValidPhone } from '../lib/phone';
 import {
   STANDARD_SCHOOL_SUBJECTS,
-  formatWhatsappTemplate,
-  isAnyChannelTemplateEnabled,
-  isWhatsappTemplateEnabled,
+  formatMessageTemplate,
+  isMessageTemplateEnabled,
   resolveMessageTypeConfig,
-} from '../lib/whatsappTemplates';
-import { triggerCentralNotificationAlert } from '../lib/notifications';
+} from '../lib/schoolTemplates';
+import {
+  buildInitialQueueState,
+  triggerCentralNotificationAlert,
+} from '../lib/notifications';
 import type {
   AttendanceEvent,
   DailyEvaluation,
@@ -56,7 +58,6 @@ interface ClassAttendanceConfirmationPanelProps {
   attendance: AttendanceEvent[];
   evaluations?: DailyEvaluation[];
   examMarks?: ExamMark[];
-  portalToken?: string | null;
   isOffline?: boolean;
   onPendingChanged?: () => void;
   onSaved?: () => void | Promise<void>;
@@ -86,7 +87,6 @@ export const ClassAttendanceConfirmationPanel: React.FC<
   attendance,
   evaluations = [],
   examMarks = [],
-  portalToken,
   isOffline = false,
   onPendingChanged,
   onSaved,
@@ -281,7 +281,7 @@ export const ClassAttendanceConfirmationPanel: React.FC<
       /head|principal|প্রধান/i.test(`${tch.designationEn || ''} ${tch.designationBn || ''}`)
     );
     const htPhone =
-      pickValidPhone(settings.headTeacherPhone, headTeacher?.phone, settings.phone) || '';
+      pickValidPhone(headTeacher?.phone, settings.phone) || '';
     const htRecipientId = headTeacher?.id || 'head_teacher';
     const htRecipientUid = headTeacher?.ownerUid || '';
     const htRecipientName =
@@ -305,7 +305,7 @@ export const ClassAttendanceConfirmationPanel: React.FC<
       .map((stu) => ({
         stu,
         messageBn:
-          formatWhatsappTemplate('classAbsentHeadBn', settings, {
+          formatMessageTemplate('classAbsentHeadBn', settings, {
             className: stu.className,
             section: stu.section,
             studentCode: stu.studentCode,
@@ -319,141 +319,7 @@ export const ClassAttendanceConfirmationPanel: React.FC<
       }));
 
     try {
-      if (portalToken && !isOffline && (typeof navigator === 'undefined' || navigator.onLine)) {
-        const items = attClassStudents.map((stu) => {
-          const isPresent = attChecked[stu.id] !== false;
-          const docId = `clsatt_${attDate}_${subjectSlug}_${stu.id}`
-            .replace(/[^a-zA-Z0-9_-]/g, '_')
-            .slice(0, 120);
-          return {
-            docId,
-            payload: {
-              personType: 'student',
-              studentId: stu.id,
-              studentCode: (stu.studentCode || stu.id).slice(0, 40),
-              studentNameBn: (stu.nameBn || stu.nameEn || 'Student').slice(0, 160),
-              studentNameEn: (stu.nameEn || stu.nameBn || 'Student').slice(0, 160),
-              className: (stu.className || attClass).slice(0, 40),
-              section: (stu.section || attSection).slice(0, 40),
-              date: attDate,
-              timeLabel: nowTimeLabel,
-              eventType: isPresent ? 'Manual_Present' : 'Manual_Absent',
-              subject: cleanSubject.slice(0, 100),
-              deviceId: 'profile_attendance',
-              deviceName: `Class: ${cleanSubject}`.slice(0, 120),
-              operationId: `clsatt_${docId}_${Date.now()}`.slice(0, 128),
-              isLate: false,
-              isEarlyExit: false,
-              ownerUid: (stu.ownerUid || '').slice(0, 128),
-              parentUid: (stu.parentUid || '').slice(0, 128),
-            },
-          };
-        });
-
-        const absentAlerts = attSendAbsentAlert
-          ? absentStudents.map((stu) => ({
-              studentId: stu.id,
-              recipientName:
-                (
-                  (lang === 'bn' ? stu.nameBn || stu.nameEn : stu.nameEn || stu.nameBn) ||
-                  stu.studentCode ||
-                  'Student'
-                )
-                  .trim()
-                  .slice(0, 160) || 'Student',
-              recipientPhone: (
-                pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone) || ''
-              ).slice(0, 40),
-              recipientUid: (stu.ownerUid || stu.parentUid || '').slice(0, 128),
-              subject: cleanSubject,
-              messageBn:
-                formatWhatsappTemplate('classAbsentGuardianBn', settings, {
-                  name: stu.nameBn || stu.nameEn,
-                  date: attDate,
-                  subject: cleanSubject,
-                  className: stu.className,
-                  section: stu.section,
-                  roll: stu.roll,
-                  studentCode: stu.studentCode,
-                  teacher: user.displayName,
-                  school: settings.nameBn,
-                }) ||
-                `আপনার সন্তান ${stu.nameBn || stu.nameEn} ${attDate} ${cleanSubject} ক্লাশে অনুপস্থিত।`,
-              sendWhatsapp: Boolean(settings.whatsappEnabled),
-            }))
-          : [];
-
-        const headAlerts = headAbsentAlertsToSend.map(({ stu, messageBn }) => ({
-          docId: `msg_htabs_${attDate}_${subjectSlug}_${stu.id}`
-            .replace(/[^a-zA-Z0-9_-]/g, '_')
-            .slice(0, 120),
-          studentId: stu.id,
-          recipientId: htRecipientId,
-          recipientUid: htRecipientUid,
-          recipientName: htRecipientName,
-          recipientPhone: htPhone,
-          subject: `${cleanSubject} — ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)`.slice(0, 160),
-          messageBn,
-          sendWhatsapp: Boolean(settings.whatsappEnabled && htPhone),
-        }));
-
-        const resp = await fetch('/api/portal/teacher-attendance', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({ items, absentAlerts, headAlerts }),
-        });
-        if (!resp.ok) {
-          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errJson.error || `Server error (${resp.status})`);
-        }
-        await onSaved?.();
-
-        const guardianPolicy = resolveMessageTypeConfig('class_absence_guardian', settings);
-        if (attSendAbsentAlert && guardianPolicy.enabled) {
-          for (const a of absentAlerts) {
-            void triggerCentralNotificationAlert({
-              portalToken,
-              messageType: 'class_absence_guardian',
-              category: 'class_absence',
-              studentId: a.studentId,
-              targetUid: a.recipientUid || undefined,
-              recipientName: a.recipientName,
-              titleBn: `${cleanSubject} — ক্লাস অনুপস্থিতি`,
-              titleEn: `${cleanSubject} — Class Absence`,
-              messageBn: a.messageBn,
-              messageEn: `Your child is absent from ${cleanSubject} class on ${attDate}.`,
-              eventId: `clsabs_${attDate}_${subjectSlug}_${a.studentId}`,
-              eventTime: new Date().toISOString(),
-              showPopup: guardianPolicy.showPopup,
-              pushEnabled: guardianPolicy.pushEnabled,
-            });
-          }
-        }
-        const headPolicy = resolveMessageTypeConfig('class_absence_head', settings);
-        if (headPolicy.enabled) {
-          for (const h of headAlerts) {
-            void triggerCentralNotificationAlert({
-              portalToken,
-              messageType: 'class_absence_head',
-              category: 'school_absence',
-              studentId: h.studentId,
-              targetUid: h.recipientUid || undefined,
-              targetRole: 'head_teacher',
-              recipientName: h.recipientName,
-              titleBn: `${cleanSubject} — স্কুলে প্রবেশ করে ক্লাসে অনুপস্থিত`,
-              titleEn: `${cleanSubject} — Present at Gate, Absent in Class`,
-              messageBn: h.messageBn,
-              eventId: h.docId,
-              eventTime: new Date().toISOString(),
-              showPopup: headPolicy.showPopup,
-              pushEnabled: headPolicy.pushEnabled,
-            });
-          }
-        }
-      } else if (isOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      if (isOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
         for (const stu of attClassStudents) {
           const isPresent = attChecked[stu.id] !== false;
           const docId = `clsatt_${attDate}_${subjectSlug}_${stu.id}`
@@ -569,7 +435,7 @@ export const ClassAttendanceConfirmationPanel: React.FC<
           await attBatch.commit();
         }
 
-        const htPendingWaDispatches: string[] = [];
+        const initialQueue = buildInitialQueueState(settings);
         try {
           const metaBatch = writeBatch(db);
           let metaOps = 0;
@@ -579,11 +445,9 @@ export const ClassAttendanceConfirmationPanel: React.FC<
           if (attSendAbsentAlert) {
             absentStudents.forEach((stu, idx) => {
               if (metaOps >= 350) return;
-              const targetPhone = (
-                pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone) || ''
-              ).slice(0, 40);
+              const targetPhone = (pickValidPhone(stu.guardianPhone) || '').slice(0, 40);
               const rawMsgBn =
-                formatWhatsappTemplate('classAbsentGuardianBn', settings, {
+                formatMessageTemplate('classAbsentGuardianBn', settings, {
                   name: stu.nameBn || stu.nameEn,
                   date: attDate,
                   subject: cleanSubject,
@@ -612,11 +476,14 @@ export const ClassAttendanceConfirmationPanel: React.FC<
                     .slice(0, 160) || 'Guardian',
                 recipientPhone: targetPhone,
                 studentId: stu.id,
-                channel: 'WhatsApp',
+                channel: initialQueue.channel,
                 templateType: 'Daily_Evaluation',
                 messageBn,
                 messageEn,
-                status: 'Pending',
+                status: initialQueue.status,
+                messengerStatus: initialQueue.messengerStatus,
+                pushStatus: initialQueue.pushStatus,
+                errorReason: initialQueue.errorReason,
                 ownerUid: (stu.ownerUid || '').slice(0, 128),
                 parentUid: (stu.parentUid || '').slice(0, 128),
                 createdBy: actorUid,
@@ -640,9 +507,6 @@ export const ClassAttendanceConfirmationPanel: React.FC<
                 recipientPhone: targetPhone,
                 subject: `${cleanSubject} — অনুপস্থিতির বার্তা`.slice(0, 160),
                 body: rawMsgBn.slice(0, 1500),
-                sendWhatsapp: Boolean(settings.whatsappEnabled && targetPhone),
-                whatsappStatus:
-                  settings.whatsappEnabled && targetPhone ? 'Pending' : 'None',
                 read: false,
                 createdAt: now,
               });
@@ -664,14 +528,17 @@ export const ClassAttendanceConfirmationPanel: React.FC<
                 recipientName: htRecipientName,
                 recipientPhone: htPhone.slice(0, 40),
                 studentId: stu.id,
-                channel: 'WhatsApp',
+                channel: initialQueue.channel,
                 templateType: 'Daily_Evaluation',
                 messageBn: messageBn.slice(0, 1000),
                 messageEn: `${stu.className} ${stu.section} ${stu.studentCode} ${stu.roll} ${stu.nameEn || stu.nameBn} absent in class.`.slice(
                   0,
                   1000
                 ),
-                status: 'Pending',
+                status: initialQueue.status,
+                messengerStatus: initialQueue.messengerStatus,
+                pushStatus: initialQueue.pushStatus,
+                errorReason: initialQueue.errorReason,
                 ownerUid: (stu.ownerUid || '').slice(0, 128),
                 parentUid: (stu.parentUid || '').slice(0, 128),
                 createdBy: actorUid,
@@ -694,16 +561,10 @@ export const ClassAttendanceConfirmationPanel: React.FC<
                 recipientPhone: htPhone.slice(0, 40),
                 subject: `${cleanSubject} — ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)`.slice(0, 160),
                 body: messageBn.slice(0, 1500),
-                sendWhatsapp: Boolean(settings.whatsappEnabled && htPhone),
-                whatsappStatus: settings.whatsappEnabled && htPhone ? 'Pending' : 'None',
                 read: false,
                 createdAt: now,
               });
               metaOps += 1;
-
-              if (settings.whatsappEnabled && htPhone) {
-                htPendingWaDispatches.push(messageBn);
-              }
             }
           }
 
@@ -727,67 +588,15 @@ export const ClassAttendanceConfirmationPanel: React.FC<
           console.warn('Secondary alert/log write skipped:', metaErr);
         }
 
-        const waGuardianAllowed = isWhatsappTemplateEnabled('classAbsentGuardianBn', settings);
-        const anyGuardianAllowed = isAnyChannelTemplateEnabled('classAbsentGuardianBn', settings);
+        const guardianAllowed = isMessageTemplateEnabled('classAbsentGuardianBn', settings);
         const guardianPolicy = resolveMessageTypeConfig('class_absence_guardian', settings);
-        const waHeadAllowed = isWhatsappTemplateEnabled('classAbsentHeadBn', settings);
-        const anyHeadAllowed = isAnyChannelTemplateEnabled('classAbsentHeadBn', settings);
+        const headAllowed = isMessageTemplateEnabled('classAbsentHeadBn', settings);
         const headPolicy = resolveMessageTypeConfig('class_absence_head', settings);
 
-        if (settings.whatsappEnabled) {
-          const idToken = await auth.currentUser?.getIdToken().catch(() => null);
-          if (idToken) {
-            if (attSendAbsentAlert && waGuardianAllowed && absentStudents.length > 0) {
-              for (const stu of absentStudents) {
-                const targetPhone = pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone);
-                if (targetPhone) {
-                  const messageBn = formatWhatsappTemplate('classAbsentGuardianBn', settings, {
-                    name: stu.nameBn || stu.nameEn,
-                    date: attDate,
-                    subject: cleanSubject,
-                    className: stu.className,
-                    section: stu.section,
-                    roll: stu.roll,
-                    studentCode: stu.studentCode,
-                    teacher: user.displayName,
-                    school: settings.nameBn,
-                  });
-                  void fetch('/api/whatsapp/dispatch', {
-                    method: 'POST',
-                    headers: {
-                      'Content-Type': 'application/json',
-                      Authorization: `Bearer ${idToken}`,
-                    },
-                    body: JSON.stringify({
-                      to: targetPhone,
-                      message: messageBn,
-                    }),
-                  });
-                }
-              }
-            }
-            if (waHeadAllowed) {
-              for (const htMsg of htPendingWaDispatches) {
-                void fetch('/api/whatsapp/dispatch', {
-                  method: 'POST',
-                  headers: {
-                    'Content-Type': 'application/json',
-                    Authorization: `Bearer ${idToken}`,
-                  },
-                  body: JSON.stringify({
-                    to: htPhone,
-                    message: htMsg,
-                  }),
-                });
-              }
-            }
-          }
-        }
-
-        if (attSendAbsentAlert && anyGuardianAllowed && absentStudents.length > 0) {
+        if (attSendAbsentAlert && guardianAllowed && absentStudents.length > 0) {
           for (const stu of absentStudents) {
             if (!stu.guardianOptIn) continue;
-            const messageBn = formatWhatsappTemplate('classAbsentGuardianBn', settings, {
+            const messageBn = formatMessageTemplate('classAbsentGuardianBn', settings, {
               name: stu.nameBn || stu.nameEn,
               date: attDate,
               subject: cleanSubject,
@@ -816,7 +625,7 @@ export const ClassAttendanceConfirmationPanel: React.FC<
           }
         }
 
-        if (anyHeadAllowed && headAbsentAlertsToSend.length > 0) {
+        if (headAllowed && headAbsentAlertsToSend.length > 0) {
           for (const { stu, messageBn } of headAbsentAlertsToSend) {
             void triggerCentralNotificationAlert({
               messageType: 'class_absence_head',
@@ -835,6 +644,7 @@ export const ClassAttendanceConfirmationPanel: React.FC<
             });
           }
         }
+        await onSaved?.();
       }
 
       setAttFeedback(

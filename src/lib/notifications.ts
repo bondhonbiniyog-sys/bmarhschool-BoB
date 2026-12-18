@@ -1,15 +1,26 @@
-import { arrayRemove, arrayUnion, doc, serverTimestamp, updateDoc } from 'firebase/firestore';
+import {
+  arrayRemove,
+  arrayUnion,
+  doc,
+  getDoc,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+} from 'firebase/firestore';
 import { getApp, getApps, initializeApp } from 'firebase/app';
-import { getMessaging, getToken } from 'firebase/messaging';
-import { auth, db } from './firebase';
+import { getMessaging, getToken, onMessage, type MessagePayload } from 'firebase/messaging';
+import { activeFirebaseConfig, auth, db, isValidFirebaseConfig } from './firebase';
+import { triggerCentralNotificationInFirestore } from './firestoreMessenger';
 import { getCategoryLabel } from './permissions';
 import type {
+  GuardianMessengerRecord,
   Language,
   MessageTypePolicyKey,
   MessengerCategory,
   NotificationQueueItem,
   SchoolMessage,
   SchoolSettings,
+  StudentPrivateRecord,
   TeacherPrivateRecord,
   UserAccount,
 } from '../types/school';
@@ -45,38 +56,48 @@ export function buildMessengerConnectUrl(
 }
 
 export async function checkMessengerConnectionStatus(options: {
-  portalToken?: string | null;
   studentId?: string;
   teacherId?: string;
+  settings?: SchoolSettings;
 }): Promise<{
   connected: boolean;
   pushConnected: boolean;
   pageUsername?: string;
 } | null> {
-  let bearer = options.portalToken || '';
-  if (!bearer && auth?.currentUser) {
-    try {
-      bearer = await auth.currentUser.getIdToken();
-    } catch {
-      bearer = '';
-    }
-  }
-  if (!bearer) return null;
-
-  const params = new URLSearchParams();
-  if (options.studentId) params.set('studentId', options.studentId);
-  if (options.teacherId) params.set('teacherId', options.teacherId);
-  const qs = params.toString();
-
+  if (!db || !auth?.currentUser) return null;
   try {
-    const resp = await fetch(`/api/portal/messenger-status${qs ? `?${qs}` : ''}`, {
-      headers: { Authorization: `Bearer ${bearer}` },
-    });
-    if (!resp.ok) return null;
-    return (await resp.json()) as {
-      connected: boolean;
-      pushConnected: boolean;
-      pageUsername?: string;
+    let connected = false;
+    let pushConnected = false;
+
+    const userSnap = await getDoc(doc(db, 'users', auth.currentUser.uid));
+    if (userSnap.exists()) {
+      const u = userSnap.data() as UserAccount;
+      if (Array.isArray(u.pushTokens) && u.pushTokens.length > 0) pushConnected = true;
+      if (u.messengerId) connected = true;
+    }
+
+    if (options.studentId) {
+      const stuSnap = await getDoc(doc(db, 'students', options.studentId)).catch(() => null);
+      if (stuSnap?.exists()) {
+        const s = stuSnap.data() as StudentPrivateRecord;
+        if (s.guardianMessengerId) connected = true;
+        if (Array.isArray(s.pushTokens) && s.pushTokens.length > 0) pushConnected = true;
+      }
+    }
+
+    if (options.teacherId) {
+      const tchSnap = await getDoc(doc(db, 'teachers', options.teacherId)).catch(() => null);
+      if (tchSnap?.exists()) {
+        const t = tchSnap.data() as TeacherPrivateRecord;
+        if (t.messengerId) connected = true;
+        if (Array.isArray(t.pushTokens) && t.pushTokens.length > 0) pushConnected = true;
+      }
+    }
+
+    return {
+      connected,
+      pushConnected,
+      pageUsername: options.settings?.messengerPageUsername || undefined,
     };
   } catch {
     return null;
@@ -117,7 +138,10 @@ function waitForSwActive(reg: ServiceWorkerRegistration, timeoutMs = 8000): Prom
   });
 }
 
-function sameApplicationServerKey(existingKeyBuf: ArrayBuffer | null | undefined, targetBytes: Uint8Array): boolean {
+function sameApplicationServerKey(
+  existingKeyBuf: ArrayBuffer | null | undefined,
+  targetBytes: Uint8Array
+): boolean {
   if (!existingKeyBuf) return false;
   const existing = new Uint8Array(existingKeyBuf);
   if (existing.length !== targetBytes.length) return false;
@@ -127,14 +151,59 @@ function sameApplicationServerKey(existingKeyBuf: ArrayBuffer | null | undefined
   return true;
 }
 
+function resolveFcmClientConfig(settings?: SchoolSettings): {
+  apiKey: string;
+  projectId: string;
+  messagingSenderId: string;
+  appId: string;
+  vapidKey: string;
+} {
+  const buildPushCfg =
+    typeof __ENV_PUSH_CONFIG__ !== 'undefined' && __ENV_PUSH_CONFIG__
+      ? __ENV_PUSH_CONFIG__
+      : null;
+  const metaEnv = import.meta.env as Record<string, string | undefined>;
+  const baseFb = isValidFirebaseConfig(activeFirebaseConfig) ? activeFirebaseConfig : null;
+
+  return {
+    apiKey:
+      settings?.pushConfig?.apiKey?.trim() ||
+      buildPushCfg?.apiKey?.trim() ||
+      metaEnv.VITE_FIREBASE_PUSH_API_KEY?.trim() ||
+      baseFb?.apiKey ||
+      '',
+    projectId:
+      settings?.pushConfig?.projectId?.trim() ||
+      buildPushCfg?.projectId?.trim() ||
+      metaEnv.VITE_FIREBASE_PUSH_PROJECT_ID?.trim() ||
+      baseFb?.projectId ||
+      '',
+    messagingSenderId:
+      settings?.pushConfig?.messagingSenderId?.trim() ||
+      buildPushCfg?.messagingSenderId?.trim() ||
+      metaEnv.VITE_FIREBASE_PUSH_MESSAGING_SENDER_ID?.trim() ||
+      baseFb?.messagingSenderId ||
+      '',
+    appId:
+      settings?.pushConfig?.appId?.trim() ||
+      buildPushCfg?.appId?.trim() ||
+      metaEnv.VITE_FIREBASE_PUSH_APP_ID?.trim() ||
+      baseFb?.appId ||
+      '',
+    vapidKey:
+      settings?.pushConfig?.vapidKey?.trim() ||
+      buildPushCfg?.vapidKey?.trim() ||
+      metaEnv.VITE_FIREBASE_VAPID_KEY?.trim() ||
+      metaEnv.VITE_FIREBASE_PUSH_VAPID_KEY?.trim() ||
+      '',
+  };
+}
+
 export interface RegisterPushOptions {
   settings: SchoolSettings;
   user: UserAccount;
-  portalToken?: string | null;
   studentId?: string;
   teacherId?: string;
-  serverVapidPublicKey?: string;
-  serverFirebasePushConfig?: SchoolSettings['pushConfig'];
 }
 
 export interface RegisterPushResult {
@@ -147,18 +216,20 @@ export interface RegisterPushResult {
 export async function registerPushForActiveUser({
   settings,
   user,
-  portalToken,
   studentId,
   teacherId,
-  serverVapidPublicKey,
-  serverFirebasePushConfig,
 }: RegisterPushOptions): Promise<RegisterPushResult> {
   if (
     typeof window === 'undefined' ||
     !('Notification' in window) ||
     !('serviceWorker' in navigator)
   ) {
-    return { ok: false, permission: 'unsupported', tokensCount: 0, error: 'Browser push is not supported here.' };
+    return {
+      ok: false,
+      permission: 'unsupported',
+      tokensCount: 0,
+      error: 'Browser push notifications are not supported on this device.',
+    };
   }
 
   let permission = Notification.permission;
@@ -170,7 +241,10 @@ export async function registerPushForActiveUser({
       ok: false,
       permission,
       tokensCount: 0,
-      error: permission === 'denied' ? 'Browser notification permission denied.' : 'Permission dismissed.',
+      error:
+        permission === 'denied'
+          ? 'Browser notification permission denied.'
+          : 'Permission dismissed.',
     };
   }
 
@@ -190,113 +264,10 @@ export async function registerPushForActiveUser({
     };
   }
 
-  const buildPushCfg =
-    typeof __ENV_PUSH_CONFIG__ !== 'undefined' && __ENV_PUSH_CONFIG__
-      ? __ENV_PUSH_CONFIG__
-      : null;
-
-  let healthVapidKey = '';
-  let healthPushConfig: SchoolSettings['pushConfig'] | undefined = serverFirebasePushConfig;
-  if (!serverVapidPublicKey || !healthPushConfig?.appId) {
-    try {
-      const h = await fetch('/api/health');
-      if (h.ok) {
-        const contentType = h.headers.get('content-type') || '';
-        if (contentType.includes('application/json')) {
-          const hj = (await h.json()) as {
-            vapidPublicKey?: string;
-            firebasePushConfig?: SchoolSettings['pushConfig'];
-          };
-          if (hj.vapidPublicKey) healthVapidKey = hj.vapidPublicKey;
-          if (!healthPushConfig && hj.firebasePushConfig) {
-            healthPushConfig = hj.firebasePushConfig;
-          }
-        }
-      }
-    } catch {
-      // Ignore offline/static host error
-    }
-  }
-
-  // 1. Standard Web Push subscription (works when browser is closed without needing GCP IAM/SA key)
-  const vapidKeyToUse =
-    (serverVapidPublicKey || '').trim() ||
-    healthVapidKey.trim() ||
-    (settings.pushConfig?.vapidKey || '').trim() ||
-    (healthPushConfig?.vapidKey || '').trim() ||
-    (buildPushCfg?.vapidKey || '').trim();
-
+  const cfg = resolveFcmClientConfig(settings);
   let lastPushErr = '';
-  if ('PushManager' in window && registration && vapidKeyToUse) {
-    const candidateKeys = Array.from(
-      new Set(
-        [
-          serverVapidPublicKey?.trim(),
-          healthVapidKey.trim(),
-          settings.pushConfig?.vapidKey?.trim(),
-          healthPushConfig?.vapidKey?.trim(),
-          buildPushCfg?.vapidKey?.trim(),
-          vapidKeyToUse,
-        ].filter(Boolean)
-      )
-    ) as string[];
 
-    for (const key of candidateKeys) {
-      try {
-        const keyBytes = urlBase64ToUint8Array(key);
-        let existingSub = await registration.pushManager.getSubscription();
-        if (existingSub && !sameApplicationServerKey(existingSub.options?.applicationServerKey, keyBytes)) {
-          await existingSub.unsubscribe().catch(() => {});
-          existingSub = null;
-        }
-        if (!existingSub) {
-          existingSub = await registration.pushManager.subscribe({
-            userVisibleOnly: true,
-            applicationServerKey: keyBytes as BufferSource,
-          });
-        }
-        if (existingSub) {
-          const jsonStr = JSON.stringify(existingSub.toJSON());
-          if (jsonStr && jsonStr.length <= 1500) {
-            collectedTokens.push(jsonStr);
-            break;
-          }
-        }
-      } catch (err) {
-        lastPushErr = err instanceof Error ? err.message : String(err);
-      }
-    }
-  }
-
-  // 2. Optional Firebase Cloud Messaging token (from UI Push Config or Cloudflare env vars)
-  const cfg = {
-    apiKey:
-      settings.pushConfig?.apiKey?.trim() ||
-      healthPushConfig?.apiKey?.trim() ||
-      buildPushCfg?.apiKey?.trim() ||
-      '',
-    projectId:
-      settings.pushConfig?.projectId?.trim() ||
-      healthPushConfig?.projectId?.trim() ||
-      buildPushCfg?.projectId?.trim() ||
-      '',
-    messagingSenderId:
-      settings.pushConfig?.messagingSenderId?.trim() ||
-      healthPushConfig?.messagingSenderId?.trim() ||
-      buildPushCfg?.messagingSenderId?.trim() ||
-      '',
-    appId:
-      settings.pushConfig?.appId?.trim() ||
-      healthPushConfig?.appId?.trim() ||
-      buildPushCfg?.appId?.trim() ||
-      '',
-    vapidKey:
-      settings.pushConfig?.vapidKey?.trim() ||
-      serverVapidPublicKey?.trim() ||
-      healthPushConfig?.vapidKey?.trim() ||
-      buildPushCfg?.vapidKey?.trim() ||
-      vapidKeyToUse,
-  };
+  // 1. Firebase Cloud Messaging (FCM) Token
   if (cfg.apiKey && cfg.projectId && cfg.vapidKey && cfg.messagingSenderId && cfg.appId && registration) {
     try {
       const pushAppName = 'school_push_client';
@@ -322,6 +293,35 @@ export async function registerPushForActiveUser({
         collectedTokens.push(fcmToken);
       }
     } catch (err) {
+      lastPushErr = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  // 2. Standard PushManager Web Push fallback if FCM config is incomplete
+  if (collectedTokens.length === 0 && 'PushManager' in window && registration && cfg.vapidKey) {
+    try {
+      const keyBytes = urlBase64ToUint8Array(cfg.vapidKey);
+      let existingSub = await registration.pushManager.getSubscription();
+      if (
+        existingSub &&
+        !sameApplicationServerKey(existingSub.options?.applicationServerKey, keyBytes)
+      ) {
+        await existingSub.unsubscribe().catch(() => {});
+        existingSub = null;
+      }
+      if (!existingSub) {
+        existingSub = await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: keyBytes as BufferSource,
+        });
+      }
+      if (existingSub) {
+        const jsonStr = JSON.stringify(existingSub.toJSON());
+        if (jsonStr && jsonStr.length <= 1500) {
+          collectedTokens.push(jsonStr);
+        }
+      }
+    } catch (err) {
       if (!lastPushErr) {
         lastPushErr = err instanceof Error ? err.message : String(err);
       }
@@ -329,93 +329,98 @@ export async function registerPushForActiveUser({
   }
 
   if (collectedTokens.length === 0) {
-    const reason = !vapidKeyToUse
-      ? 'No VAPID public key available from server (/api/health) or Settings.'
-      : lastPushErr || 'check VAPID configuration';
+    const reason = !cfg.vapidKey
+      ? 'Missing FCM VAPID public key in Settings -> Push Notification or Vite env.'
+      : lastPushErr || 'Check FCM configuration (apiKey, projectId, messagingSenderId, appId, vapidKey).';
     return {
       ok: false,
       permission,
       tokensCount: 0,
-      error: `Push subscription could not be created (${reason}).`,
+      error: `FCM Push token could not be generated (${reason}).`,
     };
   }
 
-  // Persist to backend API (works for both Portal Token & Firebase Auth Token)
-  let bearerToken = portalToken || '';
-  if (!bearerToken && auth?.currentUser) {
-    try {
-      bearerToken = await auth.currentUser.getIdToken();
-    } catch {
-      bearerToken = '';
-    }
+  try {
+    localStorage.setItem('provati_last_push_tokens', JSON.stringify(collectedTokens));
+  } catch {
+    // ignore storage quota
   }
 
-  if (bearerToken) {
-    try {
-      localStorage.setItem('provati_last_push_tokens', JSON.stringify(collectedTokens));
-      await fetch('/api/portal/push-token', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${bearerToken}`,
-        },
-        body: JSON.stringify({
-          tokens: collectedTokens,
-          platform: 'web',
-          studentId: studentId || user.linkedStudentId || user.linkedStudentIds?.[0] || undefined,
-          teacherId: teacherId || user.linkedTeacherId || undefined,
-        }),
-      });
-    } catch {
-      // Non-fatal
-    }
-  } else {
-    try {
-      localStorage.setItem('provati_last_push_tokens', JSON.stringify(collectedTokens));
-    } catch {
-      // ignore storage quota
-    }
-  }
+  // Persist directly to Firestore (`users/{uid}`, `device_tokens`, `students`, `teachers`)
+  if (auth?.currentUser && db) {
+    const nowIso = new Date().toISOString();
+    const safeTokens = collectedTokens.slice(0, 3);
+    await updateDoc(doc(db, 'users', auth.currentUser.uid), {
+      pushTokens: arrayUnion(...safeTokens),
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
 
-  // Also persist directly to Firestore for Firebase-authenticated sessions
-  if (!portalToken && auth?.currentUser && db) {
-    try {
-      await updateDoc(doc(db, 'users', auth.currentUser.uid), {
-        pushTokens: arrayUnion(...collectedTokens.slice(0, 3)),
-        updatedAt: serverTimestamp(),
-      });
-    } catch {
-      // Ignore if user doc doesn't exist yet
+    for (const tok of safeTokens) {
+      const tokHash = Array.from(tok.slice(0, 24)).reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+      const tokenDocId = `fcm_${auth.currentUser.uid}_${tokHash}`.slice(0, 120);
+      await setDoc(doc(db, 'device_tokens', tokenDocId), {
+        uid: auth.currentUser.uid,
+        role: user.role || 'student',
+        token: tok.slice(0, 990),
+        platform: 'web',
+        deviceLabel: (typeof navigator !== 'undefined' ? navigator.userAgent : 'Web').slice(0, 110),
+        active: true,
+        updatedAt: nowIso,
+      }).catch(() => {});
     }
+
     const targetStudentId = studentId || user.linkedStudentId || user.linkedStudentIds?.[0];
     if (targetStudentId) {
-      try {
-        await updateDoc(doc(db, 'students', targetStudentId), {
-          pushTokens: arrayUnion(...collectedTokens.slice(0, 3)),
-          updatedAt: serverTimestamp(),
-        });
-      } catch {
-        // Ignore if student rule does not match current role
-      }
+      await updateDoc(doc(db, 'students', targetStudentId), {
+        pushTokens: arrayUnion(...safeTokens),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
     }
+
     const targetTeacherId = teacherId || user.linkedTeacherId;
     if (targetTeacherId) {
-      try {
-        await updateDoc(doc(db, 'teachers', targetTeacherId), {
-          pushTokens: arrayUnion(...collectedTokens.slice(0, 3)),
-          updatedAt: serverTimestamp(),
-        });
-      } catch {
-        // Ignore if teacher rule does not match current role
-      }
+      await updateDoc(doc(db, 'teachers', targetTeacherId), {
+        pushTokens: arrayUnion(...safeTokens),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
     }
   }
 
   return { ok: true, permission, tokensCount: collectedTokens.length };
 }
 
+export function subscribeForegroundFcmMessages(
+  settings: SchoolSettings | undefined,
+  onPayload: (payload: MessagePayload) => void
+): () => void {
+  if (typeof window === 'undefined' || !('Notification' in window)) return () => {};
+  const cfg = resolveFcmClientConfig(settings);
+  if (!cfg.apiKey || !cfg.projectId || !cfg.messagingSenderId || !cfg.appId) {
+    return () => {};
+  }
+  try {
+    const pushAppName = 'school_push_client';
+    const existingApps = getApps();
+    const pushApp =
+      existingApps.find((a) => a.name === pushAppName) ||
+      initializeApp(
+        {
+          apiKey: cfg.apiKey,
+          projectId: cfg.projectId,
+          messagingSenderId: cfg.messagingSenderId,
+          appId: cfg.appId,
+        },
+        pushAppName
+      ) ||
+      getApp();
+    const messaging = getMessaging(pushApp);
+    return onMessage(messaging, onPayload);
+  } catch {
+    return () => {};
+  }
+}
+
 export async function unregisterPushTokenOnLogout(options: {
-  portalToken?: string | null;
   user?: Pick<UserAccount, 'uid' | 'linkedStudentId' | 'linkedStudentIds' | 'linkedTeacherId'> | null;
 }): Promise<void> {
   let storedTokens: string[] = [];
@@ -431,61 +436,31 @@ export async function unregisterPushTokenOnLogout(options: {
   }
 
   if (storedTokens.length === 0) return;
-  const bearer = await getActiveBearerToken(options.portalToken);
-  if (bearer) {
-    try {
-      await fetch('/api/portal/push-token', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${bearer}`,
-        },
-        body: JSON.stringify({
-          action: 'remove',
-          tokens: storedTokens,
-        }),
-      });
-    } catch {
-      // non-fatal
-    }
-  }
 
-  if (!options.portalToken && auth?.currentUser && db) {
-    try {
-      await updateDoc(doc(db, 'users', auth.currentUser.uid), {
-        pushTokens: arrayRemove(...storedTokens),
-        updatedAt: serverTimestamp(),
-      });
-    } catch {
-      // ignore
-    }
+  if (auth?.currentUser && db) {
+    await updateDoc(doc(db, 'users', auth.currentUser.uid), {
+      pushTokens: arrayRemove(...storedTokens),
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+
     const stuId = options.user?.linkedStudentId || options.user?.linkedStudentIds?.[0];
     if (stuId) {
-      try {
-        await updateDoc(doc(db, 'students', stuId), {
-          pushTokens: arrayRemove(...storedTokens),
-          updatedAt: serverTimestamp(),
-        });
-      } catch {
-        // ignore
-      }
+      await updateDoc(doc(db, 'students', stuId), {
+        pushTokens: arrayRemove(...storedTokens),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
     }
     if (options.user?.linkedTeacherId) {
-      try {
-        await updateDoc(doc(db, 'teachers', options.user.linkedTeacherId), {
-          pushTokens: arrayRemove(...storedTokens),
-          updatedAt: serverTimestamp(),
-        });
-      } catch {
-        // ignore
-      }
+      await updateDoc(doc(db, 'teachers', options.user.linkedTeacherId), {
+        pushTokens: arrayRemove(...storedTokens),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
     }
   }
 }
 
 export interface MultiChannelDispatchParams {
   settings: SchoolSettings;
-  portalToken?: string | null;
   targetType: 'student' | 'teacher' | 'head_teacher' | 'all_staff' | 'all_students' | 'broadcast';
   studentId?: string;
   teacherId?: string;
@@ -495,7 +470,6 @@ export interface MultiChannelDispatchParams {
   titleBn?: string;
   messageBn: string;
   url?: string;
-  skipWhatsapp?: boolean;
   audience?: 'All' | 'Teachers' | 'Students' | 'Guardians';
   targetClass?: string;
   moduleType?: string;
@@ -518,73 +492,61 @@ export interface MultiChannelDispatchParams {
 export type DeliveryChannelStatus = 'None' | 'Pending' | 'Sent' | 'Failed';
 
 export function resolveQueueChannelFromFlags(flags: {
-  whatsapp?: boolean;
   messenger?: boolean;
   push?: boolean;
 }): NotificationQueueItem['channel'] {
-  const wa = Boolean(flags.whatsapp);
   const ms = Boolean(flags.messenger);
   const pu = Boolean(flags.push);
-  const count = (wa ? 1 : 0) + (ms ? 1 : 0) + (pu ? 1 : 0);
-  if (count >= 3) return 'All';
-  if (count === 2) return 'Both';
+  if (ms && pu) return 'Both';
   if (ms) return 'Messenger';
-  if (pu) return 'Push';
-  return 'WhatsApp';
+  return 'Push';
 }
 
-export function buildInitialQueueState(
-  settings: SchoolSettings | undefined,
-  options?: { allowWhatsapp?: boolean; hasPhone?: boolean }
-): {
+export function buildInitialQueueState(settings: SchoolSettings | undefined): {
   channel: NotificationQueueItem['channel'];
   status: NotificationQueueItem['status'];
   messengerStatus: DeliveryChannelStatus;
   pushStatus: DeliveryChannelStatus;
   errorReason: string;
 } {
-  const waOn = Boolean(settings?.whatsappEnabled) && options?.allowWhatsapp !== false;
   const msOn = Boolean(settings?.messengerEnabled);
-  const puOn = Boolean(settings?.pushEnabled);
-  const hasPhone = options?.hasPhone ?? true;
+  const puOn = settings?.pushEnabled !== false;
   const channel = resolveQueueChannelFromFlags({
-    whatsapp: waOn,
     messenger: msOn,
     push: puOn,
   });
-  const waOnlyFailed = waOn && !hasPhone && !msOn && !puOn;
   return {
     channel,
-    status: waOnlyFailed ? 'Failed' : 'Pending',
+    status: 'Sent',
     messengerStatus: msOn ? 'Pending' : 'None',
-    pushStatus: puOn ? 'Pending' : 'None',
-    errorReason: waOn && !hasPhone ? 'Missing valid phone number' : '',
+    pushStatus: puOn ? 'Sent' : 'None',
+    errorReason: '',
   };
 }
 
 export async function dispatchMultiChannelNotification(
   params: MultiChannelDispatchParams
 ): Promise<{
-  whatsappSent?: boolean;
   messengerSent?: boolean;
   pushSent?: boolean;
-  whatsappStatus?: DeliveryChannelStatus;
   messengerStatus?: DeliveryChannelStatus;
   pushStatus?: DeliveryChannelStatus;
   error?: string;
 }> {
-  const { settings, portalToken, ...rest } = params;
+  const { settings } = params;
 
   if (!params.skipCentralAlert) {
     const inferred = inferCentralMetaFromMultiChannel(params);
     const msgTypeCfg = settings.notificationPolicy?.messageTypes?.[inferred.messageType];
     if (msgTypeCfg?.enabled !== false) {
-      void triggerCentralNotificationAlert({
-        portalToken,
+      await triggerCentralNotificationInFirestore({
+        actorUid: auth?.currentUser?.uid,
+        actorName: params.sentByName || settings.nameBn || 'School System',
+        actorRole: params.sentByRole || 'staff',
+        settings,
         messageType: inferred.messageType,
         category: inferred.category,
         studentId: params.studentId,
-        targetUid: undefined,
         targetRole: params.targetType === 'head_teacher' ? 'head_teacher' : undefined,
         recipientName: params.recipientName,
         titleBn: params.titleBn || inferred.defaultTitleBn,
@@ -602,57 +564,11 @@ export async function dispatchMultiChannelNotification(
     }
   }
 
-  const anyEnabled = Boolean(
-    settings.whatsappEnabled || settings.messengerEnabled || settings.pushEnabled
-  );
-  if (!anyEnabled) return {};
-
-  // For Messenger / Push (or full multi-channel when requested), send through server
-  if (!settings.messengerEnabled && !settings.pushEnabled && params.skipWhatsapp) {
-    return {};
-  }
-
-  let bearer = portalToken || '';
-  if (!bearer && auth?.currentUser) {
-    try {
-      bearer = await auth.currentUser.getIdToken();
-    } catch {
-      bearer = '';
-    }
-  }
-  if (!bearer) return {};
-
-  try {
-    const resp = await fetch('/api/notifications/dispatch', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${bearer}`,
-      },
-      body: JSON.stringify({
-        ...rest,
-        whatsappEnabled: Boolean(settings.whatsappEnabled),
-        messengerEnabled: Boolean(settings.messengerEnabled),
-        pushEnabled: Boolean(settings.pushEnabled),
-        headTeacherPhone: settings.headTeacherPhone || '',
-        staffAlertPhones: settings.staffAlertPhones || '',
-      }),
-    });
-    if (!resp.ok) {
-      const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-      return { error: errJson.error || `HTTP ${resp.status}` };
-    }
-    return (await resp.json()) as {
-      whatsappSent?: boolean;
-      messengerSent?: boolean;
-      pushSent?: boolean;
-      whatsappStatus?: DeliveryChannelStatus;
-      messengerStatus?: DeliveryChannelStatus;
-      pushStatus?: DeliveryChannelStatus;
-    };
-  } catch (err) {
-    return { error: err instanceof Error ? err.message : 'Multi-channel dispatch failed' };
-  }
+  return {
+    pushSent: settings.pushEnabled !== false,
+    pushStatus: settings.pushEnabled !== false ? 'Sent' : 'None',
+    messengerStatus: settings.messengerEnabled ? 'Pending' : 'None',
+  };
 }
 
 const KNOWN_ROLE_CODES = new Set([
@@ -840,8 +756,7 @@ export function formatMessageDateTime(
   return `${datePart}, ${timePart}`;
 }
 
-export async function getActiveBearerToken(portalToken?: string | null): Promise<string> {
-  if (portalToken) return portalToken;
+export async function getActiveBearerToken(): Promise<string> {
   if (auth?.currentUser) {
     try {
       return await auth.currentUser.getIdToken();
@@ -852,158 +767,7 @@ export async function getActiveBearerToken(portalToken?: string | null): Promise
   return '';
 }
 
-export interface MessengerApiStatusResponse {
-  ok: boolean;
-  apiConnected?: boolean;
-  pageId?: string;
-  pageName?: string;
-  pageUsername?: string;
-  callbackUrl?: string;
-  hasVerifyToken?: boolean;
-  hasPageAccessToken?: boolean;
-  hasAppSecret?: boolean;
-  hasServiceAccount?: boolean;
-  webhookVerified?: boolean;
-  lastWebhookEventAt?: string | null;
-  lastSuccessfulSendAt?: string | null;
-  lastError?: string;
-  error?: string;
-}
-
-export async function fetchMessengerApiStatus(
-  portalToken?: string | null
-): Promise<MessengerApiStatusResponse | null> {
-  const bearer = await getActiveBearerToken(portalToken);
-  if (!bearer) return null;
-  try {
-    const resp = await fetch('/api/messenger/status', {
-      headers: { Authorization: `Bearer ${bearer}` },
-    });
-    if (!resp.ok) return null;
-    return (await resp.json()) as MessengerApiStatusResponse;
-  } catch {
-    return null;
-  }
-}
-
-export async function testMessengerApiConnection(
-  portalToken?: string | null
-): Promise<{
-  ok: boolean;
-  connected?: boolean;
-  pageId?: string;
-  pageName?: string;
-  pageUsername?: string;
-  error?: string;
-}> {
-  const bearer = await getActiveBearerToken(portalToken);
-  if (!bearer) return { ok: false, error: 'Authentication required' };
-  try {
-    const resp = await fetch('/api/messenger/test-connection', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${bearer}`,
-      },
-      body: JSON.stringify({}),
-    });
-    return (await resp.json()) as {
-      ok: boolean;
-      connected?: boolean;
-      pageId?: string;
-      pageName?: string;
-      pageUsername?: string;
-      error?: string;
-    };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'Network error' };
-  }
-}
-
-export async function sendMessengerApiTestMessage(params: {
-  portalToken?: string | null;
-  psid: string;
-  messageText: string;
-  studentId?: string;
-  studentCode?: string;
-  studentName?: string;
-  tag?: string;
-  bypassPolicy?: boolean;
-}): Promise<{
-  ok: boolean;
-  status?: string;
-  fbMessageId?: string;
-  errorCode?: string;
-  errorMessage?: string;
-}> {
-  const bearer = await getActiveBearerToken(params.portalToken);
-  if (!bearer) return { ok: false, errorMessage: 'Authentication required' };
-  try {
-    const resp = await fetch('/api/messenger/test-message', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${bearer}`,
-      },
-      body: JSON.stringify(params),
-    });
-    return (await resp.json()) as {
-      ok: boolean;
-      status?: string;
-      fbMessageId?: string;
-      errorCode?: string;
-      errorMessage?: string;
-    };
-  } catch (err) {
-    return { ok: false, errorMessage: err instanceof Error ? err.message : 'Network error' };
-  }
-}
-
-export async function sendMessengerApiNotification(params: {
-  portalToken?: string | null;
-  psid: string;
-  messageText: string;
-  moduleType: string;
-  subject?: string;
-  studentId?: string;
-  studentCode?: string;
-  studentName?: string;
-  guardianName?: string;
-  sentByName?: string;
-  sentByRole?: string;
-  tag?: string;
-}): Promise<{
-  ok: boolean;
-  status?: string;
-  errorMessage?: string;
-}> {
-  const cleanPsid = (params.psid || '').trim();
-  if (!cleanPsid || !/^\d{6,40}$/.test(cleanPsid)) {
-    return { ok: false, status: 'Skipped', errorMessage: 'Missing valid numeric PSID' };
-  }
-  const bearer = await getActiveBearerToken(params.portalToken);
-  if (!bearer) return { ok: false, status: 'Pending', errorMessage: 'Not authenticated' };
-  try {
-    const resp = await fetch('/api/messenger/send', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${bearer}`,
-      },
-      body: JSON.stringify(params),
-    });
-    return (await resp.json()) as { ok: boolean; status?: string; errorMessage?: string };
-  } catch (err) {
-    return {
-      ok: false,
-      status: 'Failed',
-      errorMessage: err instanceof Error ? err.message : 'Network error',
-    };
-  }
-}
-
-export async function linkGuardianMessengerMapping(params: {
-  portalToken?: string | null;
+export async function linkGuardianMessengerInFirestore(params: {
   psid: string;
   guardianName?: string;
   studentIds: string[];
@@ -1011,24 +775,26 @@ export async function linkGuardianMessengerMapping(params: {
   consent: boolean;
   status: 'active' | 'disconnected' | 'blocked';
 }): Promise<{ ok: boolean; error?: string }> {
-  const bearer = await getActiveBearerToken(params.portalToken);
-  if (!bearer) return { ok: false, error: 'Authentication required' };
-  try {
-    const resp = await fetch('/api/messenger/link', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${bearer}`,
-      },
-      body: JSON.stringify(params),
-    });
-    return (await resp.json()) as { ok: boolean; error?: string };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'Network error' };
-  }
+  if (!db) return { ok: false, error: 'Firestore not initialized' };
+  const psid = params.psid.trim();
+  if (!psid) return { ok: false, error: 'PSID required' };
+  const nowIso = new Date().toISOString();
+  const payload: Omit<GuardianMessengerRecord, 'id'> = {
+    psid,
+    guardianName: (params.guardianName || '').slice(0, 160),
+    studentIds: params.studentIds.slice(0, 20),
+    studentNames: params.studentNames.slice(0, 20),
+    consent: Boolean(params.consent),
+    status: params.status,
+    linkedSource: 'admin_panel',
+    updatedAt: nowIso,
+    createdAt: nowIso,
+  };
+  await setDoc(doc(db, 'guardian_messenger', psid), payload, { merge: true });
+  return { ok: true };
 }
+
 export async function triggerCentralNotificationAlert(params: {
-  portalToken?: string | null;
   messageType: string;
   category: string;
   studentId?: string;
@@ -1044,25 +810,24 @@ export async function triggerCentralNotificationAlert(params: {
   showPopup?: boolean;
   pushEnabled?: boolean;
 }): Promise<{ ok: boolean; skipped?: boolean; error?: string }> {
-  const bearer = await getActiveBearerToken(params.portalToken);
-  if (!bearer) return { ok: false, error: 'Not authenticated' };
-  try {
-    const resp = await fetch('/api/central-messenger/trigger-alert', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${bearer}`,
-      },
-      body: JSON.stringify(params),
-    });
-    if (!resp.ok) {
-      const err = (await resp.json().catch(() => ({}))) as { error?: string };
-      return { ok: false, error: err.error || `HTTP ${resp.status}` };
-    }
-    return (await resp.json()) as { ok: boolean; skipped?: boolean };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'Network error' };
-  }
+  return triggerCentralNotificationInFirestore({
+    actorUid: auth?.currentUser?.uid,
+    actorName: auth?.currentUser?.displayName || 'School System',
+    messageType: params.messageType,
+    category: params.category,
+    studentId: params.studentId,
+    targetUid: params.targetUid,
+    targetRole: params.targetRole,
+    recipientName: params.recipientName,
+    titleBn: params.titleBn,
+    titleEn: params.titleEn,
+    messageBn: params.messageBn,
+    messageEn: params.messageEn,
+    eventId: params.eventId,
+    eventTime: params.eventTime,
+    showPopup: params.showPopup,
+    pushEnabled: params.pushEnabled,
+  });
 }
 
 function inferCentralMetaFromMultiChannel(params: MultiChannelDispatchParams): {

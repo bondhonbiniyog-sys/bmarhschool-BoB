@@ -109,8 +109,8 @@ export const PERMISSION_CATALOG: PermissionMeta[] = [
     key: 'guardian_contact',
     labelBn: 'অভিভাবক যোগাযোগ ও বার্তা',
     labelEn: 'Guardian Contact & Messaging',
-    descBn: 'অভিভাবক/শিক্ষার্থী/সহকর্মীকে বার্তা ও হোয়াটসঅ্যাপ পাঠানো',
-    descEn: 'Send portal and WhatsApp messages to guardians/users',
+    descBn: 'অভিভাবক/শিক্ষার্থী/সহকর্মীকে ইন-অ্যাপ মেসেঞ্জার ও পুশ বার্তা পাঠানো',
+    descEn: 'Send in-app Messenger and push notifications to guardians/users',
   },
   {
     key: 'notices_manage',
@@ -137,8 +137,8 @@ export const PERMISSION_CATALOG: PermissionMeta[] = [
     key: 'settings_manage',
     labelBn: 'স্কুল সেটিংস ও বার্তা টেমপ্লেট',
     labelEn: 'School Settings & Templates',
-    descBn: 'প্রতিষ্ঠানের তথ্য, ছুটির দিন ও WhatsApp টেমপ্লেট পরিবর্তন',
-    descEn: 'Configure school profile, holidays, and WhatsApp templates',
+    descBn: 'প্রতিষ্ঠানের তথ্য, ছুটির দিন ও বার্তা টেমপ্লেট পরিবর্তন',
+    descEn: 'Configure school profile, holidays, and message templates',
   },
   {
     key: 'system_settings',

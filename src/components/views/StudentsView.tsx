@@ -12,17 +12,17 @@ import {
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { createSecondaryFirebaseUser, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
 import { hasPermission } from '../../lib/permissions';
-import { getSchoolClassOptions } from '../../lib/whatsappTemplates';
+import { getSchoolClassOptions } from '../../lib/schoolTemplates';
 import { enqueueOperation, type SecondaryWriteSpec } from '../../lib/offlineSync';
 import { CloudinaryImageUpload } from '../CloudinaryImageUpload';
 import { ExamMarksheetSection } from '../ExamMarksheetSection';
 import { StandardIdCard } from '../StandardIdCard';
 import { MessengerPushCard } from '../MessengerPushCard';
 import { downloadIdCardA4SheetPdf } from '../../lib/idCardPdf';
-import { isValidWhatsappPhone, pickValidPhone } from '../../lib/phone';
+import { isValidIntlPhone, pickValidPhone } from '../../lib/phone';
 import type {
   AttendanceEvent,
   DailyEvaluation,
@@ -45,9 +45,7 @@ interface StudentsViewProps {
   evaluations: DailyEvaluation[];
   examMarks: ExamMark[];
   fees: StudentFee[];
-  portalToken?: string | null;
   isOffline?: boolean;
-  onPortalSyncSuccess?: () => void | Promise<void>;
   onPendingChanged?: () => void | Promise<void>;
   onLocalStudentsChange?: React.Dispatch<React.SetStateAction<StudentPrivateRecord[]>>;
   onLocalQrTokensChange?: React.Dispatch<React.SetStateAction<QrToken[]>>;
@@ -64,9 +62,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
   evaluations,
   examMarks,
   fees,
-  portalToken,
   isOffline = false,
-  onPortalSyncSuccess,
   onPendingChanged,
   onLocalStudentsChange,
   onLocalQrTokensChange,
@@ -109,7 +105,6 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
     guardianName: '',
     guardianRelation: 'Father',
     guardianPhone: '',
-    guardianWhatsapp: '',
     guardianFacebookUrl: '',
     guardianOptIn: true,
     birthRegNo: '',
@@ -305,7 +300,6 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
       guardianName: '',
       guardianRelation: 'Father',
       guardianPhone: '',
-      guardianWhatsapp: '',
       guardianFacebookUrl: '',
       guardianOptIn: true,
       birthRegNo: '',
@@ -326,9 +320,6 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
     setShowStudentPass(false);
     setShowParentPass(false);
     const cleanPhone = stu.guardianPhone === '+8801' ? '' : stu.guardianPhone;
-    const cleanWhatsapp =
-      pickValidPhone(stu.guardianWhatsapp) ||
-      (stu.guardianWhatsapp === '+8801' ? '' : stu.guardianWhatsapp || '');
     setForm({
       studentCode: stu.studentCode,
       admissionNo: stu.admissionNo,
@@ -345,7 +336,6 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
       guardianName: stu.guardianName,
       guardianRelation: stu.guardianRelation || 'Father',
       guardianPhone: cleanPhone,
-      guardianWhatsapp: cleanWhatsapp,
       guardianFacebookUrl: stu.guardianFacebookUrl || '',
       guardianOptIn: stu.guardianOptIn,
       birthRegNo: stu.birthRegNo || '',
@@ -369,7 +359,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
     const trimmedParentId = form.parentPortalUserId.trim().slice(0, 80);
     const trimmedParentPass = form.parentPortalPassword.trim();
 
-    if (!isValidWhatsappPhone(form.guardianPhone)) {
+    if (!isValidIntlPhone(form.guardianPhone)) {
       setFormError(
         lang === 'bn'
           ? 'সঠিক অভিভাবকের মোবাইল নম্বর দিন (যেমন: 017XXXXXXXX বা +88017XXXXXXXX)।'
@@ -423,12 +413,13 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
         guardianName: form.guardianName.trim().slice(0, 160),
         guardianRelation: form.guardianRelation.trim().slice(0, 60),
         guardianPhone: (pickValidPhone(form.guardianPhone) || form.guardianPhone.trim()).slice(0, 40),
-        guardianWhatsapp: pickValidPhone(form.guardianWhatsapp, form.guardianPhone).slice(0, 40),
         guardianFacebookUrl: form.guardianFacebookUrl.trim().slice(0, 300),
         guardianOptIn: form.guardianOptIn,
         birthRegNo: form.birthRegNo.trim().slice(0, 80),
         portalUserId: trimmedPortalUserId,
         parentPortalUserId: trimmedParentId,
+        ownerUid: editing?.ownerUid || '',
+        parentUid: editing?.parentUid || '',
         status: form.status,
       };
 
@@ -449,60 +440,6 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
             active: true,
           }
         : undefined;
-
-      if (portalToken) {
-        const resp = await fetch('/api/portal/students', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({
-            docId: id,
-            payload: {
-              ...privatePayload,
-              createdBy: editing?.createdBy || user.uid,
-              createdAt: editing?.createdAt || new Date().toISOString(),
-              updatedAt: new Date().toISOString(),
-            },
-            qrToken: qrTokenPayload,
-            portalCredential:
-              trimmedPortalUserId &&
-              (trimmedPassword.length >= 6 || trimmedPortalUserId !== editing?.portalUserId)
-                ? {
-                    userId: trimmedPortalUserId,
-                    password: trimmedPassword || undefined,
-                    displayName: form.nameBn.trim() || form.nameEn.trim(),
-                  }
-                : undefined,
-            parentCredential:
-              trimmedParentId &&
-              (trimmedParentPass.length >= 6 || trimmedParentId !== editing?.parentPortalUserId)
-                ? {
-                    userId: trimmedParentId,
-                    password: trimmedParentPass || undefined,
-                    displayName: form.guardianName.trim() || `${form.nameBn.trim()} অভিভাবক`,
-                  }
-                : undefined,
-          }),
-        });
-        const respJson = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
-        if (!resp.ok || !respJson.ok) {
-          setFormError(respJson.error || 'Failed to save student record.');
-          setSaving(false);
-          return;
-        }
-        await onPortalSyncSuccess?.();
-        if (editing && selectedStudent?.id === id) {
-          setSelectedStudent({
-            ...editing,
-            ...(privatePayload as Partial<StudentPrivateRecord>),
-            id,
-          });
-        }
-        setShowModal(false);
-        return;
-      }
 
       // অফলাইন মোডে pending_ops কিউতে সংরক্ষণ ও লোকাল স্টেট আপডেট
       if (effectiveOffline) {
@@ -584,72 +521,66 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
         return;
       }
 
-      // Save hashed credential on server when creating or updating User ID / password
-      const needsStudentCred =
-        trimmedPortalUserId &&
-        (trimmedPassword.length >= 6 || trimmedPortalUserId !== editing?.portalUserId);
-      const needsParentCred =
-        trimmedParentId &&
-        (trimmedParentPass.length >= 6 || trimmedParentId !== editing?.parentPortalUserId);
+      const pendingUserDocs: Array<{
+        uid: string;
+        userId: string;
+        email: string;
+        displayName: string;
+        role: 'student' | 'parent';
+      }> = [];
 
-      if (needsStudentCred || needsParentCred) {
-        const idToken = await auth.currentUser?.getIdToken();
-        if (!idToken) {
+      if (trimmedPortalUserId && trimmedPassword.length >= 6) {
+        try {
+          const createdStudentAuth = await createSecondaryFirebaseUser(
+            trimmedPortalUserId,
+            trimmedPassword,
+            form.nameBn.trim() || form.nameEn.trim()
+          );
+          privatePayload.ownerUid = createdStudentAuth.uid;
+          if (qrTokenPayload) {
+            (qrTokenPayload as Record<string, unknown>).ownerUid = createdStudentAuth.uid;
+          }
+          pendingUserDocs.push({
+            uid: createdStudentAuth.uid,
+            userId: trimmedPortalUserId,
+            email: createdStudentAuth.email,
+            displayName: form.nameBn.trim() || form.nameEn.trim(),
+            role: 'student',
+          });
+        } catch (authErr) {
           setFormError(
-            lang === 'bn'
-              ? 'লগইন সেশন পাওয়া যায়নি; পুনরায় সাইন-ইন করে চেষ্টা করুন।'
-              : 'Authentication session unavailable. Please sign in again.'
+            authErr instanceof Error
+              ? authErr.message
+              : 'Failed to create Firebase Auth account for student.'
           );
           setSaving(false);
           return;
         }
-        if (needsStudentCred) {
-          const credResp = await fetch('/api/admin/portal-credentials', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${idToken}`,
-            },
-            body: JSON.stringify({
-              userId: trimmedPortalUserId,
-              password: trimmedPassword || undefined,
-              role: 'student',
-              recordId: id,
-              displayName: form.nameBn.trim() || form.nameEn.trim(),
-              className: form.className.trim(),
-              section: form.section.trim(),
-              linkedStudentIds: [id],
-            }),
+      }
+
+      if (trimmedParentId && trimmedParentPass.length >= 6) {
+        try {
+          const createdParentAuth = await createSecondaryFirebaseUser(
+            trimmedParentId,
+            trimmedParentPass,
+            form.guardianName.trim() || `${form.nameBn.trim()} অভিভাবক`
+          );
+          privatePayload.parentUid = createdParentAuth.uid;
+          pendingUserDocs.push({
+            uid: createdParentAuth.uid,
+            userId: trimmedParentId,
+            email: createdParentAuth.email,
+            displayName: form.guardianName.trim() || `${form.nameBn.trim()} অভিভাবক`,
+            role: 'parent',
           });
-          if (!credResp.ok) {
-            const credErr = (await credResp.json().catch(() => ({}))) as { error?: string };
-            setFormError(credErr.error || 'Failed to save student portal credentials.');
-            setSaving(false);
-            return;
-          }
-        }
-        if (needsParentCred) {
-          const parResp = await fetch('/api/admin/portal-credentials', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${idToken}`,
-            },
-            body: JSON.stringify({
-              userId: trimmedParentId,
-              password: trimmedParentPass || undefined,
-              role: 'parent',
-              recordId: `parent_${id}`,
-              displayName: form.guardianName.trim() || `${form.nameBn.trim()} Guardian`,
-              linkedStudentIds: [id],
-            }),
-          });
-          if (!parResp.ok) {
-            const parErr = (await parResp.json().catch(() => ({}))) as { error?: string };
-            setFormError(parErr.error || 'Failed to save parent portal credentials.');
-            setSaving(false);
-            return;
-          }
+        } catch (authErr) {
+          setFormError(
+            authErr instanceof Error
+              ? authErr.message
+              : 'Failed to create Firebase Auth account for guardian.'
+          );
+          setSaving(false);
+          return;
         }
       }
 
@@ -709,6 +640,21 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
         actorEmail: user.email,
         actorRole: user.role,
         createdAt: now,
+      });
+
+      pendingUserDocs.forEach((uDoc) => {
+        batch.set(doc(db, 'users', uDoc.uid), {
+          uid: uDoc.uid,
+          userId: uDoc.userId,
+          email: uDoc.email,
+          displayName: uDoc.displayName,
+          role: uDoc.role,
+          accountStatus: 'active',
+          linkedStudentId: id,
+          linkedStudentIds: [id],
+          createdAt: now,
+          updatedAt: now,
+        });
       });
 
       await batch.commit();
@@ -964,9 +910,9 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
           bloodGroup: stu.bloodGroup,
           dob: stu.dob,
           joiningOrAdmissionDate: stu.admissionDate,
-          phone: stu.guardianPhone || stu.guardianWhatsapp,
+          phone: stu.guardianPhone,
           guardianName: stu.guardianName,
-          guardianPhone: stu.guardianPhone || stu.guardianWhatsapp,
+          guardianPhone: stu.guardianPhone,
           address: stu.address,
           academicYear: stu.academicYear,
           qrToken: tok?.token,
@@ -1144,7 +1090,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                         <Edit3 className="w-4 h-4" />
                       </button>
                     )}
-                    {isAdmin && canEditStudents && !portalToken && (
+                    {isAdmin && canEditStudents && (
                       <button
                         type="button"
                         onClick={() => void handleDelete(stu)}
@@ -1301,18 +1247,6 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                   value={form.guardianPhone}
                   onChange={(e) => setForm({ ...form, guardianPhone: e.target.value })}
                   placeholder="+88017XXXXXXXX"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                />
-              </div>
-              <div>
-                <label className="block mb-1 font-medium">
-                  {lang === 'bn' ? 'WhatsApp নম্বর (ঐচ্ছিক)' : 'WhatsApp Number (Optional)'}
-                </label>
-                <input
-                  type="tel"
-                  value={form.guardianWhatsapp}
-                  onChange={(e) => setForm({ ...form, guardianWhatsapp: e.target.value })}
-                  placeholder={form.guardianPhone || '+88017XXXXXXXX'}
                   className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
                 />
               </div>
@@ -1479,8 +1413,8 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
               />
               <span>
                 {lang === 'bn'
-                  ? 'অভিভাবক WhatsApp বার্তা পেতে সম্মতি দিয়েছেন (Opt-in)'
-                  : 'Guardian opted in for WhatsApp notifications'}
+                  ? 'অভিভাবক নোটিফিকেশন (Messenger ও Push) পেতে সম্মতি দিয়েছেন (Opt-in)'
+                  : 'Guardian opted in for Messenger & Push notifications'}
               </span>
             </label>
 
@@ -1568,9 +1502,9 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                   bloodGroup: selectedStudent.bloodGroup,
                   dob: selectedStudent.dob,
                   joiningOrAdmissionDate: selectedStudent.admissionDate,
-                  phone: selectedStudent.guardianPhone || selectedStudent.guardianWhatsapp,
+                  phone: selectedStudent.guardianPhone,
                   guardianName: selectedStudent.guardianName,
-                  guardianPhone: selectedStudent.guardianPhone || selectedStudent.guardianWhatsapp,
+                  guardianPhone: selectedStudent.guardianPhone,
                   address: selectedStudent.address,
                   academicYear: selectedStudent.academicYear,
                   qrToken: activeToken?.token,
@@ -1619,9 +1553,9 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                     <p className="font-semibold">
                       {selectedStudent.guardianName} ({selectedStudent.guardianRelation})
                     </p>
-                    <p className="text-slate-500 pt-2">Phone / WhatsApp</p>
+                    <p className="text-slate-500 pt-2">Mobile Number</p>
                     <p className="font-mono">{selectedStudent.guardianPhone}</p>
-                    <p className="text-slate-500 pt-2">WhatsApp Consent</p>
+                    <p className="text-slate-500 pt-2">Notification Consent</p>
                     <p>{selectedStudent.guardianOptIn ? 'Opted-in' : 'Opted-out'}</p>
                   </div>
                 </div>
@@ -1630,12 +1564,11 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                   lang={lang}
                   settings={settings}
                   user={user}
-                  portalToken={portalToken}
                   studentId={selectedStudent.id}
                   personCode={selectedStudent.studentCode || selectedStudent.id}
                   personName={selectedStudent.nameEn || selectedStudent.nameBn}
                   initialConnected={Boolean(selectedStudent.guardianMessengerId)}
-                  onRefresh={onPortalSyncSuccess}
+                  onRefresh={onPendingChanged}
                   onOpenSettings={hasPermission(user, settings, 'settings_manage') ? onOpenSettings : undefined}
                 />
               </div>

@@ -18,13 +18,12 @@ import { auth, db } from '../../lib/firebase';
 import { enqueueOfflineOperation } from '../../lib/offlineSync';
 import { pickValidPhone } from '../../lib/phone';
 import {
-  formatWhatsappTemplate,
+  formatMessageTemplate,
   getConfiguredSubjectsEntry,
   getSchoolClassOptions,
   getSubjectsForClass,
   isAnyChannelTemplateEnabled,
-  isWhatsappTemplateEnabled,
-} from '../../lib/whatsappTemplates';
+} from '../../lib/schoolTemplates';
 import {
   buildActorSenderProfile,
   buildInitialQueueState,
@@ -67,12 +66,9 @@ interface PersonalPortalViewProps {
   fees: StudentFee[];
   notices: Notice[];
   messages: SchoolMessage[];
-  portalToken?: string | null;
-  serverVapidPublicKey?: string;
   isOffline?: boolean;
   onPendingChanged?: () => void;
   onStartDailyEval?: (subject?: string, classSection?: string, date?: string) => void;
-  onPortalMessageSent?: () => void | Promise<void>;
   onOpenSettings?: () => void;
 }
 
@@ -103,12 +99,9 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
   fees,
   notices,
   messages,
-  portalToken,
-  serverVapidPublicKey,
   isOffline = false,
   onPendingChanged,
   onStartDailyEval,
-  onPortalMessageSent,
   onOpenSettings,
 }) => {
   const t = useT(lang);
@@ -120,7 +113,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
   const [msgStudentId, setMsgStudentId] = useState('');
   const [msgSubject, setMsgSubject] = useState('');
   const [msgBody, setMsgBody] = useState('');
-  const [msgSendWa, setMsgSendWa] = useState(false);
+  const [msgSendAlert, setMsgSendAlert] = useState(false);
   const [msgSending, setMsgSending] = useState(false);
   const [msgFeedback, setMsgFeedback] = useState<string | null>(null);
   const [msgError, setMsgError] = useState<string | null>(null);
@@ -402,7 +395,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
     const headTeacher = [...myTeachers, ...peerTeachers].find((tch) =>
       /head|principal|প্রধান/i.test(`${tch.designationEn || ''} ${tch.designationBn || ''}`)
     );
-    const htPhone = pickValidPhone(settings.headTeacherPhone, headTeacher?.phone, settings.phone) || '';
+    const htPhone = pickValidPhone(headTeacher?.phone, settings.phone) || '';
     const htRecipientId = headTeacher?.id || 'head_teacher';
     const htRecipientUid = headTeacher?.ownerUid || '';
     const htRecipientName =
@@ -426,7 +419,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
       .map((stu) => ({
         stu,
         messageBn:
-          formatWhatsappTemplate('classAbsentHeadBn', settings, {
+          formatMessageTemplate('classAbsentHeadBn', settings, {
             className: stu.className,
             section: stu.section,
             studentCode: stu.studentCode,
@@ -439,89 +432,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
       }));
 
     try {
-      if (portalToken) {
-        const items = attClassStudents.map((stu) => {
-          const isPresent = attChecked[stu.id] !== false;
-          const docId = `clsatt_${attDate}_${subjectSlug}_${stu.id}`
-            .replace(/[^a-zA-Z0-9_-]/g, '_')
-            .slice(0, 120);
-          return {
-            docId,
-            payload: {
-              personType: 'student',
-              studentId: stu.id,
-              studentCode: (stu.studentCode || stu.id).slice(0, 40),
-              studentNameBn: (stu.nameBn || stu.nameEn || 'Student').slice(0, 160),
-              studentNameEn: (stu.nameEn || stu.nameBn || 'Student').slice(0, 160),
-              className: (stu.className || attClass).slice(0, 40),
-              section: (stu.section || attSection).slice(0, 40),
-              date: attDate,
-              timeLabel: nowTimeLabel,
-              eventType: isPresent ? 'Manual_Present' : 'Manual_Absent',
-              subject: cleanSubject.slice(0, 100),
-              deviceId: 'profile_attendance',
-              deviceName: `Class: ${cleanSubject}`.slice(0, 120),
-              operationId: `clsatt_${docId}_${Date.now()}`.slice(0, 128),
-              isLate: false,
-              isEarlyExit: false,
-              ownerUid: (stu.ownerUid || '').slice(0, 128),
-              parentUid: (stu.parentUid || '').slice(0, 128),
-            },
-          };
-        });
-
-        const absentAlerts = attSendAbsentAlert
-          ? absentStudents.map((stu) => ({
-              studentId: stu.id,
-              recipientName:
-                ((lang === 'bn' ? stu.nameBn || stu.nameEn : stu.nameEn || stu.nameBn) || stu.studentCode || 'Student')
-                  .trim()
-                  .slice(0, 160) || 'Student',
-              recipientPhone: (pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone) || '').slice(0, 40),
-              recipientUid: (stu.ownerUid || stu.parentUid || '').slice(0, 128),
-              subject: cleanSubject,
-              messageBn:
-                formatWhatsappTemplate('classAbsentGuardianBn', settings, {
-                  name: stu.nameBn || stu.nameEn,
-                  date: attDate,
-                  subject: cleanSubject,
-                  className: stu.className,
-                  section: stu.section,
-                  roll: stu.roll,
-                  studentCode: stu.studentCode,
-                  teacher: user.displayName,
-                  school: settings.nameBn,
-                }) || `আপনার সন্তান ${stu.nameBn || stu.nameEn} ${attDate} ${cleanSubject} ক্লাশে অনুপস্থিত।`,
-              sendWhatsapp: isWhatsappTemplateEnabled('classAbsentGuardianBn', settings),
-            }))
-          : [];
-
-        const headAlerts = headAbsentAlertsToSend.map(({ stu, messageBn }) => ({
-          docId: `msg_htabs_${attDate}_${subjectSlug}_${stu.id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120),
-          studentId: stu.id,
-          recipientId: htRecipientId,
-          recipientUid: htRecipientUid,
-          recipientName: htRecipientName,
-          recipientPhone: htPhone,
-          subject: `${cleanSubject} — ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)`.slice(0, 160),
-          messageBn,
-          sendWhatsapp: Boolean(isWhatsappTemplateEnabled('classAbsentHeadBn', settings) && htPhone),
-        }));
-
-        const resp = await fetch('/api/portal/teacher-attendance', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({ items, absentAlerts, headAlerts }),
-        });
-        if (!resp.ok) {
-          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errJson.error || `Server error (${resp.status})`);
-        }
-        await onPortalMessageSent?.();
-      } else if (isOffline || !navigator.onLine) {
+      if (isOffline || !navigator.onLine) {
         for (const stu of attClassStudents) {
           const isPresent = attChecked[stu.id] !== false;
           const docId = `clsatt_${attDate}_${subjectSlug}_${stu.id}`
@@ -637,12 +548,9 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
         }
 
         // Step 2: Best-effort alerts, messages, and audit log (never roll back already-saved attendance)
-        const htPendingWaDispatches: { notifId: string; messageBn: string }[] = [];
         const guardianAbsentNotifIds = new Map<string, string>();
         const headAbsentNotifIds = new Map<string, string>();
-        const canSendGuardianWa = isWhatsappTemplateEnabled('classAbsentGuardianBn', settings);
         const canSendGuardianAny = isAnyChannelTemplateEnabled('classAbsentGuardianBn', settings);
-        const canSendHeadWa = isWhatsappTemplateEnabled('classAbsentHeadBn', settings);
         const canSendHeadAny = isAnyChannelTemplateEnabled('classAbsentHeadBn', settings);
 
         try {
@@ -659,9 +567,9 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
           if (attSendAbsentAlert) {
             absentStudents.forEach((stu, idx) => {
               if (metaOps >= 350) return;
-              const targetPhone = (pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone) || '').slice(0, 40);
+              const targetPhone = (pickValidPhone(stu.guardianPhone) || '').slice(0, 40);
               const rawMsgBn =
-                formatWhatsappTemplate('classAbsentGuardianBn', settings, {
+                formatMessageTemplate('classAbsentGuardianBn', settings, {
                   name: stu.nameBn || stu.nameEn,
                   date: attDate,
                   subject: cleanSubject,
@@ -678,15 +586,12 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
               if (
                 canSendGuardianAny &&
                 stu.guardianOptIn &&
-                ((canSendGuardianWa && Boolean(targetPhone)) || settings.messengerEnabled || settings.pushEnabled)
+                (settings.messengerEnabled || settings.pushEnabled)
               ) {
                 const notifId = `notif_clsabs_${Date.now()}_${idx}_${stu.id}`
                   .replace(/[^a-zA-Z0-9_-]/g, '_')
                   .slice(0, 120);
-                const qState = buildInitialQueueState(settings, {
-                  allowWhatsapp: canSendGuardianWa,
-                  hasPhone: Boolean(targetPhone),
-                });
+                const qState = buildInitialQueueState(settings);
                 metaBatch.set(doc(db, 'notification_queue', notifId), {
                   eventId: notifId,
                   recipientName: (stu.guardianName || stu.nameBn || stu.nameEn || 'Guardian').trim().slice(0, 160) || 'Guardian',
@@ -724,8 +629,6 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
                 recipientPhone: targetPhone,
                 subject: `${cleanSubject} — অনুপস্থিতির বার্তা`.slice(0, 160),
                 body: rawMsgBn.slice(0, 1500),
-                sendWhatsapp: Boolean(canSendGuardianWa && targetPhone),
-                whatsappStatus: canSendGuardianWa && targetPhone ? 'Pending' : 'None',
                 messengerStatus: canSendGuardianAny && settings.messengerEnabled ? 'Pending' : 'None',
                 pushStatus: canSendGuardianAny && settings.pushEnabled ? 'Pending' : 'None',
                 read: false,
@@ -746,12 +649,9 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
             if (!htNotifSnap || !htNotifSnap.exists()) {
               if (
                 canSendHeadAny &&
-                ((canSendHeadWa && Boolean(htPhone)) || settings.messengerEnabled || settings.pushEnabled)
+                (settings.messengerEnabled || settings.pushEnabled)
               ) {
-                const qState = buildInitialQueueState(settings, {
-                  allowWhatsapp: canSendHeadWa,
-                  hasPhone: Boolean(htPhone),
-                });
+                const qState = buildInitialQueueState(settings);
                 metaBatch.set(htNotifRef, {
                   eventId: htNotifId,
                   recipientName: htRecipientName,
@@ -773,15 +673,11 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
                 });
                 headAbsentNotifIds.set(stu.id, htNotifId);
                 metaOps += 1;
-                if (canSendHeadWa && htPhone) {
-                  htPendingWaDispatches.push({ notifId: htNotifId, messageBn });
-                }
               }
 
               const htMsgId = `msg_htabs_${Date.now()}_${i}_${stu.id}`
                 .replace(/[^a-zA-Z0-9_-]/g, '_')
                 .slice(0, 120);
-              const htWaEnabled = Boolean(canSendHeadWa && htPhone);
               metaBatch.set(doc(db, 'messages', htMsgId), {
                 senderUid: actorUid,
                 senderName: safeSenderName,
@@ -793,8 +689,6 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
                 recipientPhone: htPhone.slice(0, 40),
                 subject: `${cleanSubject} — ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)`.slice(0, 160),
                 body: messageBn.slice(0, 1500),
-                sendWhatsapp: htWaEnabled,
-                whatsappStatus: htWaEnabled ? 'Pending' : 'None',
                 messengerStatus: canSendHeadAny && settings.messengerEnabled ? 'Pending' : 'None',
                 pushStatus: canSendHeadAny && settings.pushEnabled ? 'Pending' : 'None',
                 read: false,
@@ -819,77 +713,6 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
           console.warn('Secondary alert/log write skipped:', metaErr);
         }
 
-        if (canSendGuardianWa || htPendingWaDispatches.length > 0) {
-          const idToken = await auth.currentUser?.getIdToken().catch(() => null);
-          if (idToken) {
-            if (canSendGuardianWa && attSendAbsentAlert && absentStudents.length > 0) {
-              for (const stu of absentStudents) {
-                const targetPhone = pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone);
-                if (targetPhone && stu.guardianOptIn) {
-                  const messageBn = formatWhatsappTemplate('classAbsentGuardianBn', settings, {
-                    name: stu.nameBn || stu.nameEn,
-                    date: attDate,
-                    subject: cleanSubject,
-                    className: stu.className,
-                    section: stu.section,
-                    roll: stu.roll,
-                    studentCode: stu.studentCode,
-                    teacher: user.displayName,
-                    school: settings.nameBn,
-                  });
-                  const nId = guardianAbsentNotifIds.get(stu.id);
-                  void fetch('/api/whatsapp/dispatch', {
-                    method: 'POST',
-                    headers: {
-                      'Content-Type': 'application/json',
-                      Authorization: `Bearer ${idToken}`,
-                    },
-                    body: JSON.stringify({
-                      to: targetPhone,
-                      message: messageBn,
-                    }),
-                  })
-                    .then((r) => (r.ok ? r.json() : null))
-                    .then((resJson: { status?: 'Pending' | 'Sent' | 'Failed'; errorReason?: string } | null) => {
-                      if (nId && resJson?.status) {
-                        void updateDoc(doc(db, 'notification_queue', nId), {
-                          status: resJson.status,
-                          errorReason: (resJson.errorReason || '').slice(0, 300),
-                          updatedAt: serverTimestamp(),
-                        }).catch(() => {});
-                      }
-                    })
-                    .catch(() => {});
-                }
-              }
-            }
-            for (const htItem of htPendingWaDispatches) {
-              void fetch('/api/whatsapp/dispatch', {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${idToken}`,
-                },
-                body: JSON.stringify({
-                  to: htPhone,
-                  message: htItem.messageBn,
-                }),
-              })
-                .then((r) => (r.ok ? r.json() : null))
-                .then((resJson: { status?: 'Pending' | 'Sent' | 'Failed'; errorReason?: string } | null) => {
-                  if (resJson?.status) {
-                    void updateDoc(doc(db, 'notification_queue', htItem.notifId), {
-                      status: resJson.status,
-                      errorReason: (resJson.errorReason || '').slice(0, 300),
-                      updatedAt: serverTimestamp(),
-                    }).catch(() => {});
-                  }
-                })
-                .catch(() => {});
-            }
-          }
-        }
-
         if (
           attSendAbsentAlert &&
           absentStudents.length > 0 &&
@@ -898,7 +721,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
         ) {
           for (const stu of absentStudents) {
             if (!stu.guardianOptIn) continue;
-            const messageBn = formatWhatsappTemplate('classAbsentGuardianBn', settings, {
+            const messageBn = formatMessageTemplate('classAbsentGuardianBn', settings, {
               name: stu.nameBn || stu.nameEn,
               date: attDate,
               subject: cleanSubject,
@@ -909,7 +732,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
               teacher: user.displayName,
               school: settings.nameBn,
             });
-            const targetPhone = pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone) || '';
+            const targetPhone = pickValidPhone(stu.guardianPhone) || '';
             const nId = guardianAbsentNotifIds.get(stu.id);
             void dispatchMultiChannelNotification({
               settings,
@@ -919,22 +742,19 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
               recipientPhone: targetPhone,
               titleBn: `${cleanSubject} — ক্লাশে অনুপস্থিতি`,
               messageBn,
-              skipWhatsapp: true,
             }).then((mcRes) => {
               if (!nId) return;
               const patch: Record<string, unknown> = {
-                messengerStatus: mcRes.messengerStatus || (settings.messengerEnabled ? 'Failed' : 'None'),
-                pushStatus: mcRes.pushStatus || (settings.pushEnabled ? 'Failed' : 'None'),
-                updatedAt: serverTimestamp(),
-              };
-              if (!canSendGuardianWa || !targetPhone) {
-                patch.status =
+                status:
                   mcRes.messengerStatus === 'Sent' || mcRes.pushStatus === 'Sent'
                     ? 'Sent'
                     : mcRes.messengerStatus === 'Failed' || mcRes.pushStatus === 'Failed'
                       ? 'Failed'
-                      : 'Pending';
-              }
+                      : 'Pending',
+                messengerStatus: mcRes.messengerStatus || (settings.messengerEnabled ? 'Failed' : 'None'),
+                pushStatus: mcRes.pushStatus || (settings.pushEnabled ? 'Failed' : 'None'),
+                updatedAt: serverTimestamp(),
+              };
               void updateDoc(doc(db, 'notification_queue', nId), patch).catch(() => {});
             });
           }
@@ -955,22 +775,19 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
               recipientPhone: htPhone,
               titleBn: `${cleanSubject} — ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)`,
               messageBn,
-              skipWhatsapp: true,
             }).then((mcRes) => {
               if (!nId) return;
               const patch: Record<string, unknown> = {
-                messengerStatus: mcRes.messengerStatus || (settings.messengerEnabled ? 'Failed' : 'None'),
-                pushStatus: mcRes.pushStatus || (settings.pushEnabled ? 'Failed' : 'None'),
-                updatedAt: serverTimestamp(),
-              };
-              if (!canSendHeadWa || !htPhone) {
-                patch.status =
+                status:
                   mcRes.messengerStatus === 'Sent' || mcRes.pushStatus === 'Sent'
                     ? 'Sent'
                     : mcRes.messengerStatus === 'Failed' || mcRes.pushStatus === 'Failed'
                       ? 'Failed'
-                      : 'Pending';
-              }
+                      : 'Pending',
+                messengerStatus: mcRes.messengerStatus || (settings.messengerEnabled ? 'Failed' : 'None'),
+                pushStatus: mcRes.pushStatus || (settings.pushEnabled ? 'Failed' : 'None'),
+                updatedAt: serverTimestamp(),
+              };
               void updateDoc(doc(db, 'notification_queue', nId), patch).catch(() => {});
             });
           }
@@ -1037,270 +854,135 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
           return;
         }
 
-        if (portalToken) {
-          if (isOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
-            throw new Error(
-              lang === 'bn'
-                ? 'ইন্টারনেট সংযোগ নেই। অনলাইন হয়ে আবার চেষ্টা করুন।'
-                : 'You are offline. Please reconnect and try again.'
-            );
-          }
-          const recipients = msgClassStudents.slice(0, 400).map((stu) => ({
-            recipientType: 'student' as const,
-            recipientId: stu.id.slice(0, 128),
-            recipientUid: (stu.ownerUid || stu.parentUid || '').slice(0, 128),
-            recipientName: getStudentDisplayName(stu),
-            recipientPhone: (pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone) || '').slice(0, 40),
-          }));
-          const resp = await fetch('/api/portal/messages', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${portalToken}`,
-            },
-            body: JSON.stringify({
-              recipients,
-              subject: subjectText,
-              body: bodyText,
-              sendWhatsapp: Boolean(msgSendWa && isWhatsappTemplateEnabled('directMessageBn', settings)),
-              sendAlerts: Boolean(msgSendWa && isAnyChannelTemplateEnabled('directMessageBn', settings)),
-            }),
-          });
-          if (!resp.ok) {
-            const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-            throw new Error(errJson.error || `Server error (${resp.status})`);
-          }
-          const respJson = (await resp.json().catch(() => ({}))) as {
-            count?: number;
-            waSentCount?: number;
-          };
-          await onPortalMessageSent?.();
-          setMsgSubject('');
-          setMsgBody('');
-          setMsgFeedback(
+        if (isOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+          throw new Error(
             lang === 'bn'
-              ? `${msgStudentClass} শ্রেণির সকল শিক্ষার্থীকে (${respJson.count || recipients.length} জন) বার্তা পাঠানো হয়েছে${
-                  msgSendWa && respJson.waSentCount
-                    ? ` (WhatsApp পাঠানো হয়েছে ${respJson.waSentCount}টি)`
-                    : '।'
-                }`
-              : `Message sent to all ${respJson.count || recipients.length} students of ${msgStudentClass}.`
+              ? 'ইন্টারনেট সংযোগ নেই। অনলাইন হয়ে আবার চেষ্টা করুন।'
+              : 'You are offline. Please reconnect and try again.'
           );
-          return;
-        } else {
-          if (isOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
-            throw new Error(
-              lang === 'bn'
-                ? 'ইন্টারনেট সংযোগ নেই। অনলাইন হয়ে আবার চেষ্টা করুন।'
-                : 'You are offline. Please reconnect and try again.'
-            );
-          }
-          if (!auth.currentUser) {
-            throw new Error(
-              lang === 'bn'
-                ? 'অনুগ্রহ করে পুনরায় সাইন ইন করে আবার চেষ্টা করুন।'
-                : 'Please sign in again to send messages.'
-            );
-          }
+        }
+        if (!auth.currentUser) {
+          throw new Error(
+            lang === 'bn'
+              ? 'অনুগ্রহ করে পুনরায় সাইন ইন করে আবার চেষ্টা করুন।'
+              : 'Please sign in again to send messages.'
+          );
+        }
 
-          const actorUid = auth.currentUser.uid;
-          const waMsgOn = Boolean(msgSendWa && isWhatsappTemplateEnabled('directMessageBn', settings));
-          const anyMsgOn = Boolean(msgSendWa && isAnyChannelTemplateEnabled('directMessageBn', settings));
-          const waStatuses = new Map<string, 'None' | 'Pending' | 'Sent' | 'Failed'>();
-          const msStatuses = new Map<string, 'None' | 'Pending' | 'Sent' | 'Failed'>();
-          const psStatuses = new Map<string, 'None' | 'Pending' | 'Sent' | 'Failed'>();
-          let waSentCount = 0;
+        const actorUid = auth.currentUser.uid;
+        const anyMsgOn = Boolean(msgSendAlert && isAnyChannelTemplateEnabled('directMessageBn', settings));
+        const msStatuses = new Map<string, 'None' | 'Pending' | 'Sent' | 'Failed'>();
+        const psStatuses = new Map<string, 'None' | 'Pending' | 'Sent' | 'Failed'>();
 
-          if (waMsgOn) {
-            const idToken = await auth.currentUser.getIdToken().catch(() => null);
-            const studentsWithPhone = msgClassStudents.filter((stu) =>
-              Boolean(pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone))
-            );
-            if (idToken && studentsWithPhone.length > 0) {
-              const WA_CONCURRENCY = 10;
-              for (let i = 0; i < studentsWithPhone.length; i += WA_CONCURRENCY) {
-                const slice = studentsWithPhone.slice(i, i + WA_CONCURRENCY);
-                await Promise.allSettled(
-                  slice.map(async (stu) => {
-                    const phone = pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone);
-                    if (!phone) return;
-                    const recName = getStudentDisplayName(stu);
-                    const controller = new AbortController();
-                    const timer = window.setTimeout(() => controller.abort(), 6000);
-                    try {
-                      const waResp = await fetch('/api/whatsapp/dispatch', {
-                        method: 'POST',
-                        signal: controller.signal,
-                        headers: {
-                          'Content-Type': 'application/json',
-                          Authorization: `Bearer ${idToken}`,
-                        },
-                        body: JSON.stringify({
-                          to: phone,
-                          message:
-                            formatWhatsappTemplate('directMessageBn', settings, {
-                              subject: subjectText,
-                              body: bodyText,
-                              sender: safeSenderName,
-                              recipient: recName,
-                              school: settings.nameBn,
-                            }) || `[${subjectText}] ${bodyText} — ${safeSenderName}`,
-                        }),
-                      });
-                      if (waResp.ok) {
-                        const waJson = (await waResp.json()) as { status?: 'Pending' | 'Sent' | 'Failed' };
-                        const st = waJson.status || 'Pending';
-                        waStatuses.set(stu.id, st);
-                        if (st === 'Sent') waSentCount += 1;
-                      } else {
-                        waStatuses.set(stu.id, 'Failed');
-                      }
-                    } catch {
-                      waStatuses.set(stu.id, 'Pending');
-                    } finally {
-                      window.clearTimeout(timer);
-                    }
-                  })
-                );
-              }
-            }
-          }
-
-          if (anyMsgOn && (settings.messengerEnabled || settings.pushEnabled)) {
-            const MC_CONCURRENCY = 10;
-            for (let i = 0; i < msgClassStudents.length; i += MC_CONCURRENCY) {
-              const slice = msgClassStudents.slice(i, i + MC_CONCURRENCY);
-              await Promise.allSettled(
-                slice.map(async (stu) => {
-                  const recName = getStudentDisplayName(stu);
-                  const formattedText =
-                    formatWhatsappTemplate('directMessageBn', settings, {
-                      subject: subjectText,
-                      body: bodyText,
-                      sender: safeSenderName,
-                      recipient: recName,
-                      school: settings.nameBn,
-                    }) || `[${subjectText}] ${bodyText} — ${safeSenderName}`;
-                  const mcRes = await dispatchMultiChannelNotification({
-                    settings,
-                    targetType: 'student',
-                    studentId: stu.id,
-                    recipientName: recName,
-                    recipientPhone: pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone) || '',
-                    titleBn: subjectText,
-                    messageBn: formattedText,
-                    skipWhatsapp: true,
-                  });
-                  if (settings.messengerEnabled) {
-                    msStatuses.set(stu.id, mcRes.messengerStatus || 'Failed');
-                  }
-                  if (settings.pushEnabled) {
-                    psStatuses.set(stu.id, mcRes.pushStatus || 'Failed');
-                  }
-                })
-              );
-            }
-          }
-
-          const now = serverTimestamp();
-          const batchTs = Date.now();
-          const CHUNK_SIZE = 180;
-          for (let start = 0; start < msgClassStudents.length; start += CHUNK_SIZE) {
-            const batch = writeBatch(db);
-            const slice = msgClassStudents.slice(start, start + CHUNK_SIZE);
-            slice.forEach((stu, offset) => {
-              const idx = start + offset;
-              const phone = (pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone) || '').slice(0, 40);
-              const msgDocId = `msg_${batchTs}_${idx}_${stu.id}`
-                .replace(/[^a-zA-Z0-9_-]/g, '_')
-                .slice(0, 120);
-              const recName = getStudentDisplayName(stu);
-              const whatsappStatus: 'None' | 'Pending' | 'Sent' | 'Failed' =
-                waStatuses.get(stu.id) || (waMsgOn && phone ? 'Pending' : 'None');
-              const messengerStatus: 'None' | 'Pending' | 'Sent' | 'Failed' =
-                msStatuses.get(stu.id) || (anyMsgOn && settings.messengerEnabled ? 'Pending' : 'None');
-              const pushStatus: 'None' | 'Pending' | 'Sent' | 'Failed' =
-                psStatuses.get(stu.id) || (anyMsgOn && settings.pushEnabled ? 'Pending' : 'None');
-
-              batch.set(doc(db, 'messages', msgDocId), {
-                senderUid: actorUid,
-                senderName: safeSenderName,
-                senderRole: safeSenderRole,
-                recipientType: 'student',
-                recipientId: stu.id.slice(0, 128),
-                recipientUid: (stu.ownerUid || stu.parentUid || '').slice(0, 128),
-                recipientName: recName,
-                recipientPhone: phone,
-                subject: subjectText,
-                body: bodyText,
-                sendWhatsapp: waMsgOn,
-                whatsappStatus,
-                messengerStatus,
-                pushStatus,
-                read: false,
-                createdAt: now,
-              });
-
-              if (anyMsgOn) {
+        if (anyMsgOn && (settings.messengerEnabled || settings.pushEnabled)) {
+          const MC_CONCURRENCY = 10;
+          for (let i = 0; i < msgClassStudents.length; i += MC_CONCURRENCY) {
+            const slice = msgClassStudents.slice(i, i + MC_CONCURRENCY);
+            await Promise.allSettled(
+              slice.map(async (stu) => {
+                const recName = getStudentDisplayName(stu);
                 const formattedText =
-                  formatWhatsappTemplate('directMessageBn', settings, {
+                  formatMessageTemplate('directMessageBn', settings, {
                     subject: subjectText,
                     body: bodyText,
                     sender: safeSenderName,
                     recipient: recName,
                     school: settings.nameBn,
                   }) || `[${subjectText}] ${bodyText} — ${safeSenderName}`;
-                const qState = buildInitialQueueState(settings, {
-                  allowWhatsapp: waMsgOn,
-                  hasPhone: Boolean(phone),
-                });
-                const overallStatus =
-                  waMsgOn && phone
-                    ? whatsappStatus === 'None'
-                      ? 'Pending'
-                      : whatsappStatus
-                    : messengerStatus === 'Sent' || pushStatus === 'Sent'
-                      ? 'Sent'
-                      : messengerStatus === 'Failed' || pushStatus === 'Failed'
-                        ? 'Failed'
-                        : qState.status;
-
-                batch.set(doc(db, 'notification_queue', `notif_${msgDocId}`), {
-                  eventId: `notif_${msgDocId}`,
+                const mcRes = await dispatchMultiChannelNotification({
+                  settings,
+                  targetType: 'student',
+                  studentId: stu.id,
                   recipientName: recName,
-                  recipientPhone: phone,
-                  studentId: stu.id.slice(0, 128),
-                  channel: qState.channel,
-                  templateType: 'Direct_Message',
-                  messageBn: formattedText.slice(0, 1000),
-                  messageEn: `[${subjectText}] ${bodyText}`.slice(0, 1000),
-                  status: overallStatus,
-                  messengerStatus,
-                  pushStatus,
-                  errorReason: qState.errorReason,
-                  ownerUid: (stu.ownerUid || '').slice(0, 128),
-                  parentUid: (stu.parentUid || '').slice(0, 128),
-                  createdBy: actorUid,
-                  createdAt: now,
-                  updatedAt: now,
+                  recipientPhone: pickValidPhone(stu.guardianPhone) || '',
+                  titleBn: subjectText,
+                  messageBn: formattedText,
                 });
-              }
-            });
-            await batch.commit();
+                if (settings.messengerEnabled) {
+                  msStatuses.set(stu.id, mcRes.messengerStatus || 'Failed');
+                }
+                if (settings.pushEnabled) {
+                  psStatuses.set(stu.id, mcRes.pushStatus || 'Failed');
+                }
+              })
+            );
           }
+        }
 
-          setMsgSubject('');
-          setMsgBody('');
-          setMsgFeedback(
-            lang === 'bn'
-              ? `${msgStudentClass} শ্রেণির সকল শিক্ষার্থীকে (${msgClassStudents.length} জন) বার্তা পাঠানো হয়েছে${
-                  waMsgOn && waSentCount > 0
-                    ? ` (WhatsApp পাঠানো হয়েছে ${waSentCount}টি)`
-                    : '।'
-                }`
-              : `Message sent to all ${msgClassStudents.length} students of ${msgStudentClass}.`
-          );
-          return;
+        const now = serverTimestamp();
+        const batchTs = Date.now();
+        const CHUNK_SIZE = 180;
+        for (let start = 0; start < msgClassStudents.length; start += CHUNK_SIZE) {
+          const batch = writeBatch(db);
+          const slice = msgClassStudents.slice(start, start + CHUNK_SIZE);
+          slice.forEach((stu, offset) => {
+            const idx = start + offset;
+            const phone = (pickValidPhone(stu.guardianPhone) || '').slice(0, 40);
+            const msgDocId = `msg_${batchTs}_${idx}_${stu.id}`
+              .replace(/[^a-zA-Z0-9_-]/g, '_')
+              .slice(0, 120);
+            const recName = getStudentDisplayName(stu);
+            const messengerStatus: 'None' | 'Pending' | 'Sent' | 'Failed' =
+              msStatuses.get(stu.id) || (anyMsgOn && settings.messengerEnabled ? 'Pending' : 'None');
+            const pushStatus: 'None' | 'Pending' | 'Sent' | 'Failed' =
+              psStatuses.get(stu.id) || (anyMsgOn && settings.pushEnabled ? 'Pending' : 'None');
+
+            batch.set(doc(db, 'messages', msgDocId), {
+              senderUid: actorUid,
+              senderName: safeSenderName,
+              senderRole: safeSenderRole,
+              recipientType: 'student',
+              recipientId: stu.id.slice(0, 128),
+              recipientUid: (stu.ownerUid || stu.parentUid || '').slice(0, 128),
+              recipientName: recName,
+              recipientPhone: phone,
+              subject: subjectText,
+              body: bodyText,
+              messengerStatus,
+              pushStatus,
+              read: false,
+              createdAt: now,
+            });
+
+            if (anyMsgOn) {
+              const formattedText =
+                formatMessageTemplate('directMessageBn', settings, {
+                  subject: subjectText,
+                  body: bodyText,
+                  sender: safeSenderName,
+                  recipient: recName,
+                  school: settings.nameBn,
+                }) || `[${subjectText}] ${bodyText} — ${safeSenderName}`;
+              const qState = buildInitialQueueState(settings);
+              const overallStatus =
+                messengerStatus === 'Sent' || pushStatus === 'Sent'
+                  ? 'Sent'
+                  : messengerStatus === 'Failed' || pushStatus === 'Failed'
+                    ? 'Failed'
+                    : qState.status;
+
+              batch.set(doc(db, 'notification_queue', `notif_${msgDocId}`), {
+                eventId: `notif_${msgDocId}`,
+                recipientName: recName,
+                recipientPhone: phone,
+                studentId: stu.id.slice(0, 128),
+                channel: qState.channel,
+                templateType: 'Direct_Message',
+                messageBn: formattedText.slice(0, 1000),
+                messageEn: `[${subjectText}] ${bodyText}`.slice(0, 1000),
+                status: overallStatus,
+                messengerStatus,
+                pushStatus,
+                errorReason: qState.errorReason,
+                ownerUid: (stu.ownerUid || '').slice(0, 128),
+                parentUid: (stu.parentUid || '').slice(0, 128),
+                createdBy: actorUid,
+                createdAt: now,
+                updatedAt: now,
+              });
+            }
+          });
+          await batch.commit();
         }
 
         setMsgSubject('');
@@ -1330,7 +1012,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
         recipientId = targetStudent.id.slice(0, 128);
         recipientUid = (targetStudent.ownerUid || targetStudent.parentUid || '').slice(0, 128);
         recipientName = getStudentDisplayName(targetStudent);
-        recipientPhone = (pickValidPhone(targetStudent.guardianWhatsapp, targetStudent.guardianPhone) || '').slice(0, 40);
+        recipientPhone = (pickValidPhone(targetStudent.guardianPhone) || '').slice(0, 40);
       } else {
         const targetTeacher =
           msgRecipientId === 'all_staff'
@@ -1357,181 +1039,106 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
         recipientPhone = (targetTeacher?.phone || '').slice(0, 40);
       }
 
-      if (portalToken) {
-        if (isOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
-          throw new Error(
-            lang === 'bn'
-              ? 'ইন্টারনেট সংযোগ নেই। অনলাইন হয়ে আবার চেষ্টা করুন।'
-              : 'You are offline. Please reconnect and try again.'
-          );
-        }
-        const resp = await fetch('/api/portal/messages', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({
-            recipientType,
-            recipientId,
-            recipientUid,
-            recipientName,
-            recipientPhone,
-            subject: subjectText,
-            body: bodyText,
-            sendWhatsapp: Boolean(msgSendWa && isWhatsappTemplateEnabled('directMessageBn', settings)),
-            sendAlerts: Boolean(msgSendWa && isAnyChannelTemplateEnabled('directMessageBn', settings)),
-          }),
-        });
-        if (!resp.ok) {
-          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errJson.error || `Server error (${resp.status})`);
-        }
-        await onPortalMessageSent?.();
-      } else {
-        if (isOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
-          throw new Error(
-            lang === 'bn'
-              ? 'ইন্টারনেট সংযোগ নেই। অনলাইন হয়ে আবার চেষ্টা করুন।'
-              : 'You are offline. Please reconnect and try again.'
-          );
-        }
-        if (!auth.currentUser) {
-          throw new Error(
-            lang === 'bn'
-              ? 'অনুগ্রহ করে পুনরায় সাইন ইন করে আবার চেষ্টা করুন।'
-              : 'Please sign in again to send messages.'
-          );
-        }
-        const directWaAllowed = isWhatsappTemplateEnabled('directMessageBn', settings);
-        const directAnyAllowed = isAnyChannelTemplateEnabled('directMessageBn', settings);
-        const directWaOn = Boolean(msgSendWa && recipientPhone && directWaAllowed);
-        const directFormatted =
-          formatWhatsappTemplate('directMessageBn', settings, {
-            subject: subjectText,
-            body: bodyText,
-            sender: safeSenderName,
-            recipient: recipientName,
-            school: settings.nameBn,
-          }) || `[${subjectText}] ${bodyText} — ${safeSenderName}`;
-        let waStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = directWaOn ? 'Pending' : 'None';
-        let waErrReason = '';
-        if (directWaOn) {
-          const idToken = await auth.currentUser.getIdToken().catch(() => null);
-          if (idToken) {
-            try {
-              const waResp = await fetch('/api/whatsapp/dispatch', {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${idToken}`,
-                },
-                body: JSON.stringify({
-                  to: recipientPhone,
-                  message: directFormatted,
-                }),
-              });
-              if (waResp.ok) {
-                const waJson = (await waResp.json()) as {
-                  status?: 'Pending' | 'Sent' | 'Failed';
-                  errorReason?: string;
-                };
-                waStatus = waJson.status || 'Pending';
-                waErrReason = waJson.errorReason || '';
-              }
-            } catch {
-              waStatus = 'Pending';
-            }
-          }
-        }
-        let msStatus: 'None' | 'Pending' | 'Sent' | 'Failed' =
-          msgSendWa && directAnyAllowed && settings.messengerEnabled ? 'Pending' : 'None';
-        let psStatus: 'None' | 'Pending' | 'Sent' | 'Failed' =
-          msgSendWa && directAnyAllowed && settings.pushEnabled ? 'Pending' : 'None';
-        if (
-          msgSendWa &&
-          directAnyAllowed &&
-          (settings.messengerEnabled || settings.pushEnabled)
-        ) {
-          const mcRes = await dispatchMultiChannelNotification({
-            settings,
-            targetType:
-              msgRecipientId === 'all_staff'
-                ? 'all_staff'
-                : recipientType === 'student'
-                  ? 'student'
-                  : 'teacher',
-            studentId: recipientType === 'student' ? recipientId : undefined,
-            teacherId:
-              recipientType !== 'student' && msgRecipientId !== 'all_staff'
-                ? recipientId
-                : undefined,
-            recipientName,
-            recipientPhone,
-            titleBn: subjectText,
-            messageBn: directFormatted,
-            skipWhatsapp: true,
-          });
-          if (settings.messengerEnabled) msStatus = mcRes.messengerStatus || 'Failed';
-          if (settings.pushEnabled) psStatus = mcRes.pushStatus || 'Failed';
-        }
-        const batch = writeBatch(db);
-        const now = serverTimestamp();
-        const singleDocId = `msg_${Date.now()}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
-        batch.set(doc(db, 'messages', singleDocId), {
-          senderUid: auth.currentUser.uid,
-          senderName: safeSenderName,
-          senderRole: safeSenderRole,
-          recipientType,
-          recipientId,
-          recipientUid,
-          recipientName,
-          recipientPhone,
+      if (isOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        throw new Error(
+          lang === 'bn'
+            ? 'ইন্টারনেট সংযোগ নেই। অনলাইন হয়ে আবার চেষ্টা করুন।'
+            : 'You are offline. Please reconnect and try again.'
+        );
+      }
+      if (!auth.currentUser) {
+        throw new Error(
+          lang === 'bn'
+            ? 'অনুগ্রহ করে পুনরায় সাইন ইন করে আবার চেষ্টা করুন।'
+            : 'Please sign in again to send messages.'
+        );
+      }
+      const directAnyAllowed = isAnyChannelTemplateEnabled('directMessageBn', settings);
+      const directFormatted =
+        formatMessageTemplate('directMessageBn', settings, {
           subject: subjectText,
           body: bodyText,
-          sendWhatsapp: Boolean(msgSendWa && directWaAllowed),
-          whatsappStatus: waStatus,
+          sender: safeSenderName,
+          recipient: recipientName,
+          school: settings.nameBn,
+        }) || `[${subjectText}] ${bodyText} — ${safeSenderName}`;
+      let msStatus: 'None' | 'Pending' | 'Sent' | 'Failed' =
+        msgSendAlert && directAnyAllowed && settings.messengerEnabled ? 'Pending' : 'None';
+      let psStatus: 'None' | 'Pending' | 'Sent' | 'Failed' =
+        msgSendAlert && directAnyAllowed && settings.pushEnabled ? 'Pending' : 'None';
+      if (
+        msgSendAlert &&
+        directAnyAllowed &&
+        (settings.messengerEnabled || settings.pushEnabled)
+      ) {
+        const mcRes = await dispatchMultiChannelNotification({
+          settings,
+          targetType:
+            msgRecipientId === 'all_staff'
+              ? 'all_staff'
+              : recipientType === 'student'
+                ? 'student'
+                : 'teacher',
+          studentId: recipientType === 'student' ? recipientId : undefined,
+          teacherId:
+            recipientType !== 'student' && msgRecipientId !== 'all_staff'
+              ? recipientId
+              : undefined,
+          recipientName,
+          recipientPhone,
+          titleBn: subjectText,
+          messageBn: directFormatted,
+        });
+        if (settings.messengerEnabled) msStatus = mcRes.messengerStatus || 'Failed';
+        if (settings.pushEnabled) psStatus = mcRes.pushStatus || 'Failed';
+      }
+      const batch = writeBatch(db);
+      const now = serverTimestamp();
+      const singleDocId = `msg_${Date.now()}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+      batch.set(doc(db, 'messages', singleDocId), {
+        senderUid: auth.currentUser.uid,
+        senderName: safeSenderName,
+        senderRole: safeSenderRole,
+        recipientType,
+        recipientId,
+        recipientUid,
+        recipientName,
+        recipientPhone,
+        subject: subjectText,
+        body: bodyText,
+        messengerStatus: msStatus,
+        pushStatus: psStatus,
+        read: false,
+        createdAt: now,
+      });
+      if (msgSendAlert && directAnyAllowed) {
+        const qState = buildInitialQueueState(settings);
+        const overallStatus =
+          msStatus === 'Sent' || psStatus === 'Sent'
+            ? 'Sent'
+            : msStatus === 'Failed' || psStatus === 'Failed'
+              ? 'Failed'
+              : qState.status;
+        const cleanStuId = /^[a-zA-Z0-9_-]+$/.test(recipientId) ? recipientId.slice(0, 128) : '';
+        batch.set(doc(db, 'notification_queue', `notif_${singleDocId}`), {
+          eventId: `notif_${singleDocId}`,
+          recipientName: recipientName.slice(0, 160),
+          recipientPhone: recipientPhone.slice(0, 40),
+          ...(cleanStuId ? { studentId: cleanStuId } : {}),
+          channel: qState.channel,
+          templateType: 'Direct_Message',
+          messageBn: directFormatted.slice(0, 1000),
+          messageEn: `[${subjectText}] ${bodyText}`.slice(0, 1000),
+          status: overallStatus,
           messengerStatus: msStatus,
           pushStatus: psStatus,
-          read: false,
+          errorReason: qState.errorReason.slice(0, 300),
+          createdBy: auth.currentUser.uid,
           createdAt: now,
+          updatedAt: now,
         });
-        if (msgSendWa && directAnyAllowed) {
-          const qState = buildInitialQueueState(settings, {
-            allowWhatsapp: directWaAllowed,
-            hasPhone: Boolean(recipientPhone),
-          });
-          const overallStatus =
-            directWaAllowed && recipientPhone
-              ? waStatus === 'None'
-                ? 'Pending'
-                : waStatus
-              : msStatus === 'Sent' || psStatus === 'Sent'
-                ? 'Sent'
-                : msStatus === 'Failed' || psStatus === 'Failed'
-                  ? 'Failed'
-                  : qState.status;
-          const cleanStuId = /^[a-zA-Z0-9_-]+$/.test(recipientId) ? recipientId.slice(0, 128) : '';
-          batch.set(doc(db, 'notification_queue', `notif_${singleDocId}`), {
-            eventId: `notif_${singleDocId}`,
-            recipientName: recipientName.slice(0, 160),
-            recipientPhone: recipientPhone.slice(0, 40),
-            ...(cleanStuId ? { studentId: cleanStuId } : {}),
-            channel: qState.channel,
-            templateType: 'Direct_Message',
-            messageBn: directFormatted.slice(0, 1000),
-            messageEn: `[${subjectText}] ${bodyText}`.slice(0, 1000),
-            status: overallStatus,
-            messengerStatus: msStatus,
-            pushStatus: psStatus,
-            errorReason: (waErrReason || qState.errorReason).slice(0, 300),
-            createdBy: auth.currentUser.uid,
-            createdAt: now,
-            updatedAt: now,
-          });
-        }
-        await batch.commit();
       }
+      await batch.commit();
 
       setMsgSubject('');
       setMsgBody('');
@@ -1971,11 +1578,8 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
                 lang={lang}
                 settings={settings}
                 user={user}
-                portalToken={portalToken}
-                serverVapidPublicKey={serverVapidPublicKey}
                 personCode={user.userId || user.uid || ''}
                 personName={user.displayName || user.userId || ''}
-                onRefresh={onPortalMessageSent}
                 onOpenSettings={hasPermission(user, settings, 'settings_manage') ? onOpenSettings : undefined}
               />
             </div>
@@ -2041,7 +1645,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
                 <div className="flex justify-between gap-2">
                   <dt className="text-slate-500 flex items-center gap-1">
                     <Phone className="w-3.5 h-3.5" />
-                    <span>{lang === 'bn' ? 'মোবাইল / WhatsApp' : 'Phone / WhatsApp'}</span>
+                    <span>{lang === 'bn' ? 'মোবাইল' : 'Phone'}</span>
                   </dt>
                   <dd className="font-mono text-right">{primaryTeacher.phone || '-'}</dd>
                 </div>
@@ -2090,13 +1694,10 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
                 lang={lang}
                 settings={settings}
                 user={user}
-                portalToken={portalToken}
-                serverVapidPublicKey={serverVapidPublicKey}
                 teacherId={primaryTeacher.id}
                 personCode={primaryTeacher.teacherCode || primaryTeacher.portalUserId || primaryTeacher.id}
                 personName={primaryTeacher.nameEn || primaryTeacher.nameBn}
                 initialConnected={Boolean(primaryTeacher.messengerId)}
-                onRefresh={onPortalMessageSent}
                 onOpenSettings={hasPermission(user, settings, 'settings_manage') ? onOpenSettings : undefined}
               />
             </div>
@@ -2198,11 +1799,8 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
               lang={lang}
               settings={settings}
               user={user}
-              portalToken={portalToken}
-              serverVapidPublicKey={serverVapidPublicKey}
               personCode={user.linkedStudentId || user.userId || user.uid || ''}
               personName={user.displayName || user.userId || ''}
-              onRefresh={onPortalMessageSent}
             />
           </div>
         </div>
@@ -2300,10 +1898,6 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
                   <dt className="text-slate-500">{lang === 'bn' ? 'মোবাইল' : 'Phone'}</dt>
                   <dd className="font-mono text-right">{primaryStudent.guardianPhone || '-'}</dd>
                 </div>
-                <div className="flex justify-between gap-2">
-                  <dt className="text-slate-500">WhatsApp</dt>
-                  <dd className="font-mono text-right">{primaryStudent.guardianWhatsapp || primaryStudent.guardianPhone || '-'}</dd>
-                </div>
                 {primaryStudent.emergencyContact && (
                   <div className="flex justify-between gap-2">
                     <dt className="text-slate-500">{lang === 'bn' ? 'জরুরি যোগাযোগ' : 'Emergency'}</dt>
@@ -2336,13 +1930,10 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
               lang={lang}
               settings={settings}
               user={user}
-              portalToken={portalToken}
-              serverVapidPublicKey={serverVapidPublicKey}
               studentId={primaryStudent.id}
               personCode={primaryStudent.studentCode || primaryStudent.id}
               personName={primaryStudent.nameEn || primaryStudent.nameBn}
               initialConnected={Boolean(primaryStudent.guardianMessengerId)}
-              onRefresh={onPortalMessageSent}
             />
           </div>
 
@@ -2631,13 +2222,13 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
               <label className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
                 <input
                   type="checkbox"
-                  checked={msgSendWa}
-                  onChange={(e) => setMsgSendWa(e.target.checked)}
+                  checked={msgSendAlert}
+                  onChange={(e) => setMsgSendAlert(e.target.checked)}
                 />
                 <span>
                   {lang === 'bn'
-                    ? 'WhatsApp / Messenger / Push-এ পাঠান'
-                    : 'Also send via WhatsApp / Messenger / Push'}
+                    ? 'Messenger / Push-এ পাঠান'
+                    : 'Also send via Messenger / Push'}
                 </span>
               </label>
               <button

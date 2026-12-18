@@ -18,11 +18,10 @@ import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebas
 import { downloadFeeReceiptPdf } from '../../lib/pdfReceipt';
 import { hasPermission } from '../../lib/permissions';
 import {
-  formatWhatsappTemplate,
+  formatMessageTemplate,
   getSchoolClassOptions,
   isAnyChannelTemplateEnabled,
-  isWhatsappTemplateEnabled,
-} from '../../lib/whatsappTemplates';
+} from '../../lib/schoolTemplates';
 import {
   buildInitialQueueState,
   dispatchMultiChannelNotification,
@@ -45,9 +44,7 @@ interface FinanceViewProps {
   students: StudentPrivateRecord[];
   fees: StudentFee[];
   ledger: FinanceLedgerEntry[];
-  portalToken?: string | null;
   isOffline?: boolean;
-  onPortalSyncSuccess?: () => void | Promise<void>;
   onPendingChanged?: () => void | Promise<void>;
   onLocalFeesChange?: React.Dispatch<React.SetStateAction<StudentFee[]>>;
   onLocalLedgerChange?: React.Dispatch<React.SetStateAction<FinanceLedgerEntry[]>>;
@@ -60,9 +57,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
   students,
   fees,
   ledger,
-  portalToken,
   isOffline = false,
-  onPortalSyncSuccess,
   onPendingChanged,
   onLocalFeesChange,
   onLocalLedgerChange,
@@ -71,7 +66,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
   const isSuperAdmin = user.role === 'super_admin';
   const isAdmin = isSuperAdmin || user.role === 'school_admin';
   const canViewLedger = hasPermission(user, settings, 'finance_ledger');
-  const canManageSystem = !portalToken && isSuperAdmin && hasPermission(user, settings, 'system_settings');
+  const canManageSystem = isSuperAdmin && hasPermission(user, settings, 'system_settings');
   const effectiveOffline = isOffline || (typeof navigator !== 'undefined' && !navigator.onLine);
   const [tab, setTab] = useState<'fees' | 'ledger'>('fees');
 
@@ -425,7 +420,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         collectedBy: actorUid,
       };
 
-      if (effectiveOffline && !portalToken) {
+      if (effectiveOffline) {
         const secondaryWrites: SecondaryWriteSpec[] = [];
         const ledgerEntry: FinanceLedgerEntry = {
           id: ledgerId,
@@ -480,84 +475,6 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         return;
       }
 
-      if (portalToken) {
-        const feeResp = await fetch('/api/portal/fees', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({ docId: feeId, payload: feeDocBase }),
-        });
-        if (!feeResp.ok) {
-          const errJson = (await feeResp.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errJson.error || 'Failed to record fee.');
-        }
-        if (cleanPaid > 0 && canViewLedger) {
-          await fetch('/api/portal/ledger', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${portalToken}`,
-            },
-            body: JSON.stringify({
-              docId: ledgerId,
-              payload: {
-                type: 'Income',
-                category: `Student Fee (${feeType})`.slice(0, 100),
-                description: `${feeDocBase.studentCode} (${feeDocBase.className}) — ${cleanMonth}`.slice(0, 400),
-                amount: cleanPaid,
-                accountType: paymentMethod === 'Bank' ? 'Bank' : 'Cash',
-                date: todayStr,
-                referenceNo: receiptNo,
-                recordedBy: actorUid,
-              },
-            }),
-          }).catch(() => {});
-        }
-        await onPortalSyncSuccess?.();
-        if (stu.guardianOptIn && isAnyChannelTemplateEnabled('feeUpdateBn', settings)) {
-          const feeMsgBn = formatWhatsappTemplate('feeUpdateBn', settings, {
-            name: stu.nameBn || stu.nameEn,
-            className: stu.className,
-            feeType,
-            month: cleanMonth,
-            paid: String(cleanPaid),
-            due: String(Math.max(0, netDue - cleanPaid)),
-            status,
-            receiptNo,
-            school: settings.nameBn,
-          });
-          void dispatchMultiChannelNotification({
-            settings,
-            portalToken,
-            targetType: 'student',
-            studentId: stu.id,
-            psid: stu.guardianMessengerId,
-            recipientName: stu.guardianName || stu.nameBn,
-            recipientPhone: stu.guardianWhatsapp || stu.guardianPhone,
-            titleBn: 'বেতন ও ফি রসিদ',
-            messageBn: feeMsgBn,
-            moduleType: 'Fees & Payments',
-            subject: `${feeType} — ${cleanMonth}`,
-            studentCode: stu.studentCode,
-            studentName: stu.nameBn || stu.nameEn,
-            guardianName: stu.guardianName,
-            sentByName: user.displayName,
-            sentByRole: user.role,
-          });
-        }
-        setActiveReceipt({ id: feeId, ...feeDocBase });
-        setFeedback({
-          type: 'ok',
-          text:
-            lang === 'bn'
-              ? `ফি সংগ্রহ সফল হয়েছে! রসিদ নং ${receiptNo} — ${stu.nameBn} (৳${cleanPaid})`
-              : `Fee recorded successfully! Receipt ${receiptNo} — ${stu.nameEn} (৳${cleanPaid})`,
-        });
-        return;
-      }
-
       const now = serverTimestamp();
       const feeDocPayload = {
         ...feeDocBase,
@@ -599,7 +516,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
       const shouldNotifyFee =
         stu.guardianOptIn && isAnyChannelTemplateEnabled('feeUpdateBn', settings);
       const feeMsgBn = shouldNotifyFee
-        ? formatWhatsappTemplate('feeUpdateBn', settings, {
+        ? formatMessageTemplate('feeUpdateBn', settings, {
             name: stu.nameBn || stu.nameEn,
             className: stu.className,
             feeType,
@@ -612,12 +529,9 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
           })
         : '';
       const notifId = `notif_fee_${uniqueSuffix}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
-      const phone = stu.guardianWhatsapp || stu.guardianPhone || '';
+      const phone = stu.guardianPhone || '';
       if (shouldNotifyFee && feeMsgBn) {
-        const initState = buildInitialQueueState(settings, {
-          allowWhatsapp: isWhatsappTemplateEnabled('feeUpdateBn', settings),
-          hasPhone: Boolean(phone),
-        });
+        const initState = buildInitialQueueState(settings);
         batch.set(doc(db, 'notification_queue', notifId), {
           eventId: feeId,
           recipientName: (stu.guardianName || stu.nameBn || 'Guardian').slice(0, 160),
@@ -660,7 +574,12 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
           sentByRole: user.role,
         }).then((mcRes) => {
           void updateDoc(doc(db, 'notification_queue', notifId), {
-            ...(mcRes.whatsappStatus && mcRes.whatsappStatus !== 'None' ? { status: mcRes.whatsappStatus } : {}),
+            status:
+              mcRes.messengerStatus === 'Sent' || mcRes.pushStatus === 'Sent'
+                ? 'Sent'
+                : mcRes.messengerStatus === 'Failed' || mcRes.pushStatus === 'Failed'
+                  ? 'Failed'
+                  : 'Pending',
             messengerStatus: mcRes.messengerStatus || (settings.messengerEnabled ? 'Failed' : 'None'),
             pushStatus: mcRes.pushStatus || (settings.pushEnabled ? 'Failed' : 'None'),
             updatedAt: serverTimestamp(),
@@ -681,7 +600,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
             : `Fee recorded successfully! Receipt ${receiptNo} — ${stu.nameEn} (৳${cleanPaid})`,
       });
     } catch (err) {
-      if (effectiveOffline && !portalToken) {
+      if (effectiveOffline) {
         const offlineFeeId = `fee_off_${Date.now()}`;
         const offlineFee: StudentFee = {
           id: offlineFeeId,
@@ -735,7 +654,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
             ? `ফি সংরক্ষণ ব্যর্থ হয়েছে: ${msg}`
             : `Failed to record fee: ${msg}`,
       });
-      if (!portalToken && (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('insufficient'))) {
+      if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('insufficient')) {
         handleFirestoreError(err, OperationType.WRITE, 'student_fees');
       }
     } finally {
@@ -784,7 +703,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         feePatch.amountDue = cleanDue;
       }
 
-      if (effectiveOffline && !portalToken) {
+      if (effectiveOffline) {
         const secondaryWrites: SecondaryWriteSpec[] = [];
         const ledgerEntry: FinanceLedgerEntry = {
           id: ledgerId,
@@ -837,89 +756,6 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         return;
       }
 
-      if (portalToken) {
-        const feePayload = {
-          ...editingFee,
-          ...feePatch,
-        };
-        const resp = await fetch('/api/portal/fees', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({ docId: editingFee.id, payload: feePayload }),
-        });
-        if (!resp.ok) {
-          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errJson.error || 'Failed to update fee.');
-        }
-        if (cleanAddPaid > 0 && canViewLedger) {
-          await fetch('/api/portal/ledger', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${portalToken}`,
-            },
-            body: JSON.stringify({
-              docId: ledgerId,
-              payload: {
-                type: 'Income',
-                category: `Due Payment (${editingFee.feeType})`.slice(0, 100),
-                description: `${editingFee.studentCode} (${editingFee.className}) — ${editingFee.monthLabel}`.slice(0, 400),
-                amount: cleanAddPaid,
-                accountType: editFeeMethod === 'Bank' ? 'Bank' : 'Cash',
-                date: todayStr,
-                referenceNo: receiptNo,
-                recordedBy: actorUid,
-              },
-            }),
-          }).catch(() => {});
-        }
-        await onPortalSyncSuccess?.();
-        const stuEdit = students.find((s) => s.id === editingFee.studentId);
-        if (stuEdit && stuEdit.guardianOptIn && isAnyChannelTemplateEnabled('feeUpdateBn', settings)) {
-          const feeMsgBn = formatWhatsappTemplate('feeUpdateBn', settings, {
-            name: stuEdit.nameBn || stuEdit.nameEn,
-            className: stuEdit.className,
-            feeType: editingFee.feeType,
-            month: editingFee.monthLabel,
-            paid: String(nextTotalPaid),
-            due: String(Math.max(0, netDue - nextTotalPaid)),
-            status: nextStatus,
-            receiptNo,
-            school: settings.nameBn,
-          });
-          void dispatchMultiChannelNotification({
-            settings,
-            portalToken,
-            targetType: 'student',
-            studentId: stuEdit.id,
-            psid: stuEdit.guardianMessengerId,
-            recipientName: stuEdit.guardianName || stuEdit.nameBn,
-            recipientPhone: stuEdit.guardianWhatsapp || stuEdit.guardianPhone,
-            titleBn: 'ফি আপডেট',
-            messageBn: feeMsgBn,
-            moduleType: 'Fees & Payments',
-            subject: `${editingFee.feeType} — ${editingFee.monthLabel}`,
-            studentCode: stuEdit.studentCode,
-            studentName: stuEdit.nameBn || stuEdit.nameEn,
-            guardianName: stuEdit.guardianName,
-            sentByName: user.displayName,
-            sentByRole: user.role,
-          });
-        }
-        setEditingFee(null);
-        setFeedback({
-          type: 'ok',
-          text:
-            lang === 'bn'
-              ? `ফি ও বকেয়া আপডেট হয়েছে (মোট পরিশোধিত: ৳${nextTotalPaid}, স্ট্যাটাস: ${nextStatus})`
-              : `Fee updated (Total paid: ৳${nextTotalPaid}, Status: ${nextStatus})`,
-        });
-        return;
-      }
-
       const now = serverTimestamp();
       const batch = writeBatch(db);
 
@@ -958,7 +794,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         stuEdit && stuEdit.guardianOptIn && isAnyChannelTemplateEnabled('feeUpdateBn', settings)
       );
       const editMsgBn = shouldNotifyEdit && stuEdit
-        ? formatWhatsappTemplate('feeUpdateBn', settings, {
+        ? formatMessageTemplate('feeUpdateBn', settings, {
             name: stuEdit.nameBn || stuEdit.nameEn,
             className: stuEdit.className,
             feeType: editingFee.feeType,
@@ -972,11 +808,8 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         : '';
       const editNotifId = `notif_fee_upd_${uniqueSuffix}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
       if (shouldNotifyEdit && stuEdit && editMsgBn) {
-        const phone = stuEdit.guardianWhatsapp || stuEdit.guardianPhone || '';
-        const initState = buildInitialQueueState(settings, {
-          allowWhatsapp: isWhatsappTemplateEnabled('feeUpdateBn', settings),
-          hasPhone: Boolean(phone),
-        });
+        const phone = stuEdit.guardianPhone || '';
+        const initState = buildInitialQueueState(settings);
         batch.set(doc(db, 'notification_queue', editNotifId), {
           eventId: editingFee.id,
           recipientName: (stuEdit.guardianName || stuEdit.nameBn || 'Guardian').slice(0, 160),
@@ -1007,7 +840,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
           studentId: stuEdit.id,
           psid: stuEdit.guardianMessengerId,
           recipientName: stuEdit.guardianName || stuEdit.nameBn,
-          recipientPhone: stuEdit.guardianWhatsapp || stuEdit.guardianPhone,
+          recipientPhone: stuEdit.guardianPhone,
           titleBn: 'ফি আপডেট',
           messageBn: editMsgBn,
           moduleType: 'Fees & Payments',
@@ -1019,7 +852,12 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
           sentByRole: user.role,
         }).then((mcRes) => {
           void updateDoc(doc(db, 'notification_queue', editNotifId), {
-            ...(mcRes.whatsappStatus && mcRes.whatsappStatus !== 'None' ? { status: mcRes.whatsappStatus } : {}),
+            status:
+              mcRes.messengerStatus === 'Sent' || mcRes.pushStatus === 'Sent'
+                ? 'Sent'
+                : mcRes.messengerStatus === 'Failed' || mcRes.pushStatus === 'Failed'
+                  ? 'Failed'
+                  : 'Pending',
             messengerStatus: mcRes.messengerStatus || (settings.messengerEnabled ? 'Failed' : 'None'),
             pushStatus: mcRes.pushStatus || (settings.pushEnabled ? 'Failed' : 'None'),
             updatedAt: serverTimestamp(),
@@ -1036,11 +874,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
             : `Fee updated (Total paid: ৳${nextTotalPaid}, Status: ${nextStatus})`,
       });
     } catch (err) {
-      if (portalToken) {
-        setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Update failed.' });
-      } else {
-        handleFirestoreError(err, OperationType.UPDATE, `student_fees/${editingFee.id}`);
-      }
+      handleFirestoreError(err, OperationType.UPDATE, `student_fees/${editingFee.id}`);
     } finally {
       setSaving(false);
     }
@@ -1050,7 +884,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
     if (!isAdmin) return;
     setSaving(true);
     try {
-      if (effectiveOffline && !portalToken) {
+      if (effectiveOffline) {
         await enqueueOperation({
           type: 'fee',
           action: 'delete',
@@ -1071,32 +905,6 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         return;
       }
 
-      if (portalToken) {
-        const resp = await fetch('/api/portal/fees', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({ action: 'delete', docId: fee.id }),
-        });
-        if (!resp.ok) {
-          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errJson.error || 'Delete failed.');
-        }
-        await onPortalSyncSuccess?.();
-        setConfirmDeleteFeeId(null);
-        if (activeReceipt?.id === fee.id) setActiveReceipt(null);
-        setFeedback({
-          type: 'ok',
-          text:
-            lang === 'bn'
-              ? `ফি রেকর্ড (${fee.receiptNo || fee.studentCode}) মুছে ফেলা হয়েছে।`
-              : `Deleted fee record (${fee.receiptNo || fee.studentCode}).`,
-        });
-        return;
-      }
-
       await deleteDoc(doc(db, 'student_fees', fee.id));
       setConfirmDeleteFeeId(null);
       if (activeReceipt?.id === fee.id) setActiveReceipt(null);
@@ -1108,11 +916,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
             : `Deleted fee record (${fee.receiptNo || fee.studentCode}).`,
       });
     } catch (err) {
-      if (portalToken) {
-        setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Delete failed.' });
-      } else {
-        handleFirestoreError(err, OperationType.DELETE, `student_fees/${fee.id}`);
-      }
+      handleFirestoreError(err, OperationType.DELETE, `student_fees/${fee.id}`);
     } finally {
       setSaving(false);
     }
@@ -1141,7 +945,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         recordedBy: actorUid,
       };
 
-      if (effectiveOffline && !portalToken) {
+      if (effectiveOffline) {
         await enqueueOperation({
           type: 'ledger',
           action: 'create',
@@ -1157,31 +961,6 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
             lang === 'bn'
               ? `অফলাইনে ${ledgerType === 'Income' ? 'আয়' : 'ব্যয়'} এন্ট্রি কিউ করা হয়েছে।`
               : `${ledgerType} entry queued offline.`,
-        });
-        return;
-      }
-
-      if (portalToken) {
-        const resp = await fetch('/api/portal/ledger', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({ docId: entryId, payload: entryBase }),
-        });
-        if (!resp.ok) {
-          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errJson.error || 'Failed to save ledger entry.');
-        }
-        await onPortalSyncSuccess?.();
-        setLedgerDescription('');
-        setFeedback({
-          type: 'ok',
-          text:
-            lang === 'bn'
-              ? `${ledgerType === 'Income' ? 'আয়' : 'ব্যয়'} এন্ট্রি সফলভাবে সংরক্ষিত হয়েছে।`
-              : `${ledgerType} entry recorded successfully.`,
         });
         return;
       }
@@ -1204,7 +983,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setFeedback({ type: 'err', text: msg });
-      if (!portalToken && msg.toLowerCase().includes('permission')) {
+      if (msg.toLowerCase().includes('permission')) {
         handleFirestoreError(err, OperationType.WRITE, 'finance_ledger');
       }
     } finally {
@@ -1244,7 +1023,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         referenceNo: editLedgerRef.trim().slice(0, 60),
       };
 
-      if (effectiveOffline && !portalToken) {
+      if (effectiveOffline) {
         await enqueueOperation({
           type: 'ledger',
           action: 'update',
@@ -1259,28 +1038,6 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         setFeedback({
           type: 'ok',
           text: lang === 'bn' ? 'অফলাইনে ক্যাশবুক এন্ট্রি আপডেট হয়েছে।' : 'Cashbook entry updated offline.',
-        });
-        return;
-      }
-
-      if (portalToken) {
-        const resp = await fetch('/api/portal/ledger', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({ docId: editingLedger.id, payload: { ...editingLedger, ...patch } }),
-        });
-        if (!resp.ok) {
-          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errJson.error || 'Failed to update ledger.');
-        }
-        await onPortalSyncSuccess?.();
-        setEditingLedger(null);
-        setFeedback({
-          type: 'ok',
-          text: lang === 'bn' ? 'দৈনিক ক্যাশবুক এন্ট্রি আপডেট হয়েছে।' : 'Cashbook entry updated.',
         });
         return;
       }
@@ -1304,11 +1061,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         text: lang === 'bn' ? 'দৈনিক ক্যাশবুক এন্ট্রি আপডেট হয়েছে।' : 'Cashbook entry updated.',
       });
     } catch (err) {
-      if (portalToken) {
-        setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Update failed.' });
-      } else {
-        handleFirestoreError(err, OperationType.UPDATE, `finance_ledger/${editingLedger.id}`);
-      }
+      handleFirestoreError(err, OperationType.UPDATE, `finance_ledger/${editingLedger.id}`);
     } finally {
       setSaving(false);
     }
@@ -1320,7 +1073,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
     if (!actorUid) return;
     setSaving(true);
     try {
-      if (effectiveOffline && !portalToken) {
+      if (effectiveOffline) {
         await enqueueOperation({
           type: 'ledger',
           action: 'delete',
@@ -1333,28 +1086,6 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         setFeedback({
           type: 'ok',
           text: lang === 'bn' ? 'অফলাইনে ক্যাশবুক এন্ট্রি ডিলিট কিউ করা হয়েছে।' : 'Cashbook entry deletion queued offline.',
-        });
-        return;
-      }
-
-      if (portalToken) {
-        const resp = await fetch('/api/portal/ledger', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({ action: 'delete', docId: entry.id }),
-        });
-        if (!resp.ok) {
-          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errJson.error || 'Failed to delete ledger.');
-        }
-        await onPortalSyncSuccess?.();
-        setConfirmDeleteLedgerId(null);
-        setFeedback({
-          type: 'ok',
-          text: lang === 'bn' ? 'ক্যাশবুক এন্ট্রি মুছে ফেলা হয়েছে।' : 'Cashbook entry deleted.',
         });
         return;
       }
@@ -1378,11 +1109,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         text: lang === 'bn' ? 'ক্যাশবুক এন্ট্রি মুছে ফেলা হয়েছে।' : 'Cashbook entry deleted.',
       });
     } catch (err) {
-      if (portalToken) {
-        setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Delete failed.' });
-      } else {
-        handleFirestoreError(err, OperationType.DELETE, `finance_ledger/${entry.id}`);
-      }
+      handleFirestoreError(err, OperationType.DELETE, `finance_ledger/${entry.id}`);
     } finally {
       setSaving(false);
     }

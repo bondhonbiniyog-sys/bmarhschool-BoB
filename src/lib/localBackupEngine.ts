@@ -1,17 +1,30 @@
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  orderBy,
+  query,
+  serverTimestamp,
+  writeBatch,
+} from 'firebase/firestore';
 import { openDB } from 'idb';
 import JSZip from 'jszip';
 import type {
+  DeletePreviewModuleItem,
   DeletePreviewSummary,
   DeletionHistoryRecord,
   LocalBackupFolderMeta,
   LocalBackupManifest,
   LocalZipBackupEntry,
   SchoolSettings,
-  WindowsBackupAgentSummary,
-  WindowsLocalAgentStatus,
 } from '../types/school';
-import { getActiveBearerToken } from './notifications';
-import { compressImage, TARGET_MAX_IMAGE_BYTES } from './cloudinary';
+import {
+  compressImage,
+  resolveEffectiveCloudinaryConfig,
+  TARGET_MAX_IMAGE_BYTES,
+} from './cloudinary';
+import { auth, db, reauthenticateCurrentUser } from './firebase';
 
 const BACKUP_DB_NAME = 'school-local-backup-db';
 const BACKUP_DB_VERSION = 1;
@@ -19,6 +32,34 @@ const STORE_HANDLES = 'handles';
 const STORE_META = 'meta';
 const PRIMARY_FOLDER_KEY = 'primary_backup_folder';
 const FOLDER_META_KEY = 'backup_folder_meta';
+
+const BACKUP_MODULE_COLLECTIONS: {
+  key: string;
+  collection: string;
+  labelBn: string;
+  labelEn: string;
+  deletableByMonth: boolean;
+}[] = [
+  { key: 'students', collection: 'students', labelBn: 'শিক্ষার্থী রেকর্ড', labelEn: 'Students', deletableByMonth: false },
+  { key: 'student_public_profiles', collection: 'student_public_profiles', labelBn: 'শিক্ষার্থী পাবলিক প্রোফাইল', labelEn: 'Student Public Profiles', deletableByMonth: false },
+  { key: 'teachers', collection: 'teachers', labelBn: 'শিক্ষক ও কর্মী', labelEn: 'Teachers & Staff', deletableByMonth: false },
+  { key: 'teacher_public_profiles', collection: 'teacher_public_profiles', labelBn: 'শিক্ষক পাবলিক প্রোফাইল', labelEn: 'Teacher Public Profiles', deletableByMonth: false },
+  { key: 'qr_tokens', collection: 'qr_tokens', labelBn: 'QR টোকেন', labelEn: 'QR Tokens', deletableByMonth: false },
+  { key: 'scanner_devices', collection: 'scanner_devices', labelBn: 'স্ক্যানার ডিভাইস', labelEn: 'Scanner Devices', deletableByMonth: false },
+  { key: 'home_banners', collection: 'home_banners', labelBn: 'হোম ব্যানার', labelEn: 'Home Banners', deletableByMonth: false },
+  { key: 'library_books', collection: 'library_books', labelBn: 'লাইব্রেরি বই', labelEn: 'Library Books', deletableByMonth: false },
+  { key: 'users', collection: 'users', labelBn: 'ব্যবহারকারী', labelEn: 'User Accounts', deletableByMonth: false },
+  { key: 'attendance_events', collection: 'attendance_events', labelBn: 'উপস্থিতি ইভেন্ট', labelEn: 'Attendance Events', deletableByMonth: true },
+  { key: 'daily_evaluations', collection: 'daily_evaluations', labelBn: 'দৈনিক মূল্যায়ন', labelEn: 'Daily Evaluations', deletableByMonth: true },
+  { key: 'exam_marks', collection: 'exam_marks', labelBn: 'পরীক্ষার নম্বর', labelEn: 'Exam Marks', deletableByMonth: true },
+  { key: 'student_fees', collection: 'student_fees', labelBn: 'শিক্ষার্থী ফি', labelEn: 'Student Fees', deletableByMonth: true },
+  { key: 'finance_ledger', collection: 'finance_ledger', labelBn: 'আয়-ব্যয় খাতা', labelEn: 'Finance Ledger', deletableByMonth: true },
+  { key: 'notices', collection: 'notices', labelBn: 'নোটিশ', labelEn: 'Notices', deletableByMonth: true },
+  { key: 'notification_queue', collection: 'notification_queue', labelBn: 'নোটিফিকেশন কিউ', labelEn: 'Notification Queue', deletableByMonth: true },
+  { key: 'messages', collection: 'messages', labelBn: 'সরাসরি বার্তা', labelEn: 'Direct Messages', deletableByMonth: true },
+  { key: 'audit_logs', collection: 'audit_logs', labelBn: 'অডিট লগ', labelEn: 'Audit Logs', deletableByMonth: true },
+  { key: 'message_delivery_logs', collection: 'message_delivery_logs', labelBn: 'মেসেজ ডেলিভারি লগ', labelEn: 'Delivery Logs', deletableByMonth: true },
+];
 
 type DirectoryPickerWindow = Window & {
   showDirectoryPicker?: (opts?: {
@@ -30,12 +71,12 @@ type DirectoryPickerWindow = Window & {
 
 async function getBackupDb() {
   return openDB(BACKUP_DB_NAME, BACKUP_DB_VERSION, {
-    upgrade(db) {
-      if (!db.objectStoreNames.contains(STORE_HANDLES)) {
-        db.createObjectStore(STORE_HANDLES);
+    upgrade(idb) {
+      if (!idb.objectStoreNames.contains(STORE_HANDLES)) {
+        idb.createObjectStore(STORE_HANDLES);
       }
-      if (!db.objectStoreNames.contains(STORE_META)) {
-        db.createObjectStore(STORE_META);
+      if (!idb.objectStoreNames.contains(STORE_META)) {
+        idb.createObjectStore(STORE_META);
       }
     },
   });
@@ -58,10 +99,21 @@ export function getTodayDhakaDateStr(): string {
   return fmt.format(new Date());
 }
 
+function getDhakaTimeFileStr(): string {
+  const fmt = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Dhaka',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+  return fmt.format(new Date()).replace(/:/g, '-');
+}
+
 export async function getStoredFolderMeta(): Promise<LocalBackupFolderMeta | null> {
   try {
-    const db = await getBackupDb();
-    const meta = (await db.get(STORE_META, FOLDER_META_KEY)) as LocalBackupFolderMeta | undefined;
+    const idb = await getBackupDb();
+    const meta = (await idb.get(STORE_META, FOLDER_META_KEY)) as LocalBackupFolderMeta | undefined;
     return meta || null;
   } catch {
     return null;
@@ -69,14 +121,14 @@ export async function getStoredFolderMeta(): Promise<LocalBackupFolderMeta | nul
 }
 
 export async function saveStoredFolderMeta(meta: LocalBackupFolderMeta): Promise<void> {
-  const db = await getBackupDb();
-  await db.put(STORE_META, meta, FOLDER_META_KEY);
+  const idb = await getBackupDb();
+  await idb.put(STORE_META, meta, FOLDER_META_KEY);
 }
 
 export async function getStoredDirectoryHandle(): Promise<FileSystemDirectoryHandle | null> {
   try {
-    const db = await getBackupDb();
-    const handle = (await db.get(STORE_HANDLES, PRIMARY_FOLDER_KEY)) as
+    const idb = await getBackupDb();
+    const handle = (await idb.get(STORE_HANDLES, PRIMARY_FOLDER_KEY)) as
       | FileSystemDirectoryHandle
       | undefined;
     return handle || null;
@@ -140,9 +192,9 @@ export async function selectOrChangeLocalBackupFolder(): Promise<{
     lastBackupSource: prevMeta?.lastBackupSource,
   };
 
-  const db = await getBackupDb();
-  await db.put(STORE_HANDLES, handle, PRIMARY_FOLDER_KEY);
-  await db.put(STORE_META, nextMeta, FOLDER_META_KEY);
+  const idb = await getBackupDb();
+  await idb.put(STORE_HANDLES, handle, PRIMARY_FOLDER_KEY);
+  await idb.put(STORE_META, nextMeta, FOLDER_META_KEY);
   return { handle, meta: nextMeta };
 }
 
@@ -151,11 +203,6 @@ async function computeSha256Hex(bytes: Uint8Array): Promise<string> {
   copy.set(bytes);
   const digest = await crypto.subtle.digest('SHA-256', copy.buffer);
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-async function buildAdminHeaders(portalToken?: string | null): Promise<Record<string, string>> {
-  const bearer = await getActiveBearerToken(portalToken);
-  return bearer ? { Authorization: `Bearer ${bearer}` } : {};
 }
 
 export function triggerBlobDownload(blob: Blob, fileName: string): void {
@@ -167,6 +214,90 @@ export function triggerBlobDownload(blob: Blob, fileName: string): void {
   a.click();
   document.body.removeChild(a);
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
+function serializeValue(val: unknown): unknown {
+  if (!val || typeof val !== 'object') return val;
+  const obj = val as { toDate?: () => Date; seconds?: number };
+  if (typeof obj.toDate === 'function') return obj.toDate().toISOString();
+  if (typeof obj.seconds === 'number') return new Date(obj.seconds * 1000).toISOString();
+  if (Array.isArray(val)) return val.map(serializeValue);
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    out[k] = serializeValue(v);
+  }
+  return out;
+}
+
+function extractRecordDateStr(row: Record<string, unknown>): string {
+  for (const key of ['date', 'publishDate', 'paidDate', 'admissionDate', 'joiningDate', 'eventTime', 'createdAt', 'updatedAt']) {
+    const raw = row[key];
+    if (typeof raw === 'string' && /^\d{4}-\d{2}/.test(raw)) {
+      return raw.slice(0, 10);
+    }
+  }
+  return '';
+}
+
+function matchesYear(row: Record<string, unknown>, year: string): boolean {
+  if (!year || year === 'all') return true;
+  if (typeof row.academicYear === 'string' && row.academicYear === year) return true;
+  const d = extractRecordDateStr(row);
+  if (d) return d.startsWith(year);
+  return true; // keep static master records in backup
+}
+
+function matchesYearMonthStrictly(row: Record<string, unknown>, year: string, month: string): boolean {
+  const d = extractRecordDateStr(row);
+  if (!d) return false;
+  if (month === 'all') return d.startsWith(`${year}-`);
+  const targetPrefix = `${year}-${month.padStart(2, '0')}`;
+  return d.startsWith(targetPrefix);
+}
+
+function collectMediaAssets(
+  settings: SchoolSettings | null,
+  modules: Record<string, Array<Record<string, unknown>>>
+) {
+  const assets: Array<{
+    url: string;
+    sourceModule: string;
+    docId: string;
+    field: string;
+    ext: string;
+    zipPath: string;
+  }> = [];
+  const seenUrls = new Set<string>();
+
+  const pushAsset = (url: unknown, sourceModule: string, docId: string, field: string) => {
+    if (typeof url !== 'string' || !url.startsWith('http') || seenUrls.has(url)) return;
+    seenUrls.add(url);
+    const isPdf = field === 'pdfUrl' || url.toLowerCase().includes('.pdf');
+    const ext = isPdf ? 'pdf' : url.toLowerCase().includes('.png') ? 'png' : 'jpg';
+    const safeId = docId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    assets.push({
+      url,
+      sourceModule,
+      docId,
+      field,
+      ext,
+      zipPath: `media/${sourceModule}/${safeId}_${field}.${ext}`,
+    });
+  };
+
+  if (settings) {
+    pushAsset(settings.logoUrl, 'school_settings', 'main', 'logoUrl');
+    pushAsset(settings.headTeacherPhotoUrl, 'school_settings', 'main', 'headTeacherPhotoUrl');
+  }
+  for (const [modKey, rows] of Object.entries(modules)) {
+    for (const row of rows) {
+      const id = String(row.id || '');
+      for (const field of ['photoUrl', 'imageUrl', 'coverUrl', 'pdfUrl']) {
+        pushAsset(row[field], modKey, id, field);
+      }
+    }
+  }
+  return assets;
 }
 
 export interface LocalBackupRunResult {
@@ -184,55 +315,50 @@ export interface LocalBackupRunResult {
 export async function runLocalYearZipBackup(options: {
   year: string;
   reason: LocalBackupManifest['reason'];
-  portalToken?: string | null;
   folderHandle?: FileSystemDirectoryHandle | null;
   downloadIfNoFolder?: boolean;
   onProgress?: (msg: string, pct: number) => void;
 }): Promise<LocalBackupRunResult> {
-  const { year, reason, portalToken, onProgress } = options;
-  const headers = await buildAdminHeaders(portalToken);
-  onProgress?.('সার্ভার থেকে নির্বাচিত বছরের ডেটা সংগ্রহ করা হচ্ছে...', 10);
-
-  const exportResp = await fetch(
-    `/api/admin/local-backup/export?year=${encodeURIComponent(year)}`,
-    { headers }
-  );
-  if (!exportResp.ok) {
-    const errBody = await exportResp.json().catch(() => ({})) as { error?: string };
-    throw new Error(errBody.error || `Export failed (HTTP ${exportResp.status})`);
+  const { year, reason, onProgress } = options;
+  if (!db) {
+    throw new Error('Firebase Firestore is not configured.');
   }
 
-  const payload = (await exportResp.json()) as {
-    ok: boolean;
-    year: string;
-    exportedAt: string;
-    dhakaDate: string;
-    dhakaTime: string;
-    exportedBy: string;
-    settings: SchoolSettings | null;
-    modules: Record<string, unknown[]>;
-    counts: Record<string, number>;
-    totalRecords: number;
-    mediaAssets: Array<{
-      url: string;
-      publicId?: string;
-      sourceModule: string;
-      docId: string;
-      field: string;
-      ext: string;
-      zipPath: string;
-    }>;
-  };
+  onProgress?.('Firestore থেকে নির্বাচিত বছরের ডেটা সংগ্রহ করা হচ্ছে...', 10);
+
+  const settingsSnap = await getDoc(doc(db, 'school_settings', 'main')).catch(() => null);
+  const settingsData = settingsSnap?.exists()
+    ? (serializeValue(settingsSnap.data()) as SchoolSettings)
+    : null;
+
+  const modules: Record<string, Array<Record<string, unknown>>> = {};
+  const counts: Record<string, number> = {};
+  let totalRecords = 0;
+
+  for (let idx = 0; idx < BACKUP_MODULE_COLLECTIONS.length; idx += 1) {
+    const mod = BACKUP_MODULE_COLLECTIONS[idx];
+    const snap = await getDocs(collection(db, mod.collection)).catch(() => null);
+    const rows = (snap?.docs || [])
+      .map((d) => ({
+        id: d.id,
+        ...(serializeValue(d.data()) as Record<string, unknown>),
+      }))
+      .filter((r) => (mod.deletableByMonth ? matchesYear(r, year) : true));
+
+    modules[mod.key] = rows;
+    counts[mod.key] = rows.length;
+    totalRecords += rows.length;
+  }
 
   const zip = new JSZip();
-  if (payload.settings) {
-    zip.file('data/school_settings.json', JSON.stringify(payload.settings, null, 2));
+  if (settingsData) {
+    zip.file('data/school_settings.json', JSON.stringify(settingsData, null, 2));
   }
-  for (const [modKey, rows] of Object.entries(payload.modules || {})) {
-    zip.file(`data/${modKey}.json`, JSON.stringify(rows || [], null, 2));
+  for (const [modKey, rows] of Object.entries(modules)) {
+    zip.file(`data/${modKey}.json`, JSON.stringify(rows, null, 2));
   }
 
-  const mediaAssets = Array.isArray(payload.mediaAssets) ? payload.mediaAssets : [];
+  const mediaAssets = collectMediaAssets(settingsData, modules);
   let mediaDownloaded = 0;
   let mediaFailed = 0;
   const mediaWarnings: string[] = [];
@@ -240,46 +366,43 @@ export async function runLocalYearZipBackup(options: {
 
   for (let i = 0; i < mediaAssets.length; i += 1) {
     const asset = mediaAssets[i];
-    const pct = 20 + Math.round(((i + 1) / Math.max(1, mediaAssets.length)) * 55);
-    onProgress?.(
-      `ছবি ও PDF কপি হচ্ছে (${i + 1}/${mediaAssets.length})...`,
-      pct
-    );
+    const pct = 25 + Math.round(((i + 1) / Math.max(1, mediaAssets.length)) * 50);
+    onProgress?.(`Cloudinary ছবি ও PDF কপি হচ্ছে (${i + 1}/${mediaAssets.length})...`, pct);
     try {
-      const mfResp = await fetch(
-        `/api/admin/local-backup/media-fetch?url=${encodeURIComponent(asset.url)}`,
-        { headers }
-      );
-      if (!mfResp.ok) {
+      const resp = await fetch(asset.url);
+      if (!resp.ok) {
         mediaFailed += 1;
-        mediaWarnings.push(`${asset.url} (HTTP ${mfResp.status})`);
+        mediaWarnings.push(`${asset.url} (HTTP ${resp.status})`);
         continue;
       }
-      const bytes = new Uint8Array(await mfResp.arrayBuffer());
+      const bytes = new Uint8Array(await resp.arrayBuffer());
       zip.file(asset.zipPath, bytes);
       mediaMap.push({ ...asset, sizeBytes: bytes.byteLength });
       mediaDownloaded += 1;
     } catch (err) {
       mediaFailed += 1;
-      mediaWarnings.push(`${asset.url} (${err instanceof Error ? err.message : 'fetch error'})`);
+      mediaWarnings.push(`${asset.url} (${err instanceof Error ? err.message : 'CORS/network error'})`);
     }
   }
 
   zip.file('data/media-map.json', JSON.stringify(mediaMap, null, 2));
 
+  const dhakaDate = getTodayDhakaDateStr();
+  const dhakaTime = getDhakaTimeFileStr();
+
   const manifest: LocalBackupManifest = {
     format: 'school-local-backup-v1',
     zeroCloudStorage: true,
-    year: payload.year || year,
+    year: year || 'all',
     reason,
-    dhakaDate: payload.dhakaDate || getTodayDhakaDateStr(),
-    dhakaTime: payload.dhakaTime || '00-00-00',
-    exportedAt: payload.exportedAt || new Date().toISOString(),
-    exportedBy: payload.exportedBy || 'admin',
-    schoolNameEn: payload.settings?.nameEn || '',
-    schoolNameBn: payload.settings?.nameBn || '',
-    counts: payload.counts || {},
-    totalRecords: Number(payload.totalRecords || 0),
+    dhakaDate,
+    dhakaTime,
+    exportedAt: new Date().toISOString(),
+    exportedBy: auth?.currentUser?.email || auth?.currentUser?.uid || 'admin',
+    schoolNameEn: settingsData?.nameEn || '',
+    schoolNameBn: settingsData?.nameBn || '',
+    counts,
+    totalRecords,
     mediaTotal: mediaAssets.length,
     mediaDownloaded,
     mediaFailed,
@@ -321,39 +444,9 @@ export async function runLocalYearZipBackup(options: {
       await writable.write(writeBuf);
       await writable.close();
 
-      // Read-back verification to prove file is written cleanly on local disk
       const writtenFile = await fileHandle.getFile();
       if (writtenFile.size !== zipBytes.byteLength || writtenFile.size < 64) {
         throw new Error('Local ZIP verification failed: written file size mismatch.');
-      }
-
-      // Also maintain local folder index file
-      try {
-        const idxHandle = await targetHandle.getFileHandle('_local-backup-index.json', { create: true });
-        let entries: Array<Record<string, unknown>> = [];
-        try {
-          const existingTxt = await (await idxHandle.getFile()).text();
-          const parsed = JSON.parse(existingTxt);
-          if (Array.isArray(parsed)) entries = parsed;
-        } catch {
-          entries = [];
-        }
-        entries.unshift({
-          year: manifest.year,
-          fileName,
-          dhakaDate: manifest.dhakaDate,
-          reason,
-          totalRecords: manifest.totalRecords,
-          mediaDownloaded,
-          sizeBytes: zipBytes.byteLength,
-          sha256,
-          savedAt: new Date().toISOString(),
-        });
-        const idxWritable = await idxHandle.createWritable();
-        await idxWritable.write(JSON.stringify(entries.slice(0, 200), null, 2));
-        await idxWritable.close();
-      } catch {
-        // index write optional
       }
 
       savedToFolder = true;
@@ -459,7 +552,7 @@ async function isMediaUrlReachable(url: string): Promise<boolean> {
     const resp = await fetch(url, { method: 'HEAD', mode: 'cors' });
     return resp.ok;
   } catch {
-    return true; // If CORS blocks HEAD check on an intact CDN URL, assume alive unless known 404
+    return true;
   }
 }
 
@@ -469,7 +562,6 @@ async function reuploadRestoredAssetToCloudinary(options: {
   fileName: string;
   isPdf: boolean;
   settings: SchoolSettings | null;
-  portalToken?: string | null;
 }): Promise<string | null> {
   const fileObj = options.zip.file(options.zipPath);
   if (!fileObj) return null;
@@ -489,48 +581,25 @@ async function reuploadRestoredAssetToCloudinary(options: {
         uploadFileName = uploadFileName.replace(/\.[^./\\]+$/, '') + '.webp';
       }
     } catch {
-      // keep rawBlob if browser canvas decode fails on restored blob
+      // keep rawBlob
     }
   }
-  const headers = await buildAdminHeaders(options.portalToken);
+
+  const effectiveCloud = resolveEffectiveCloudinaryConfig({
+    cloudName: options.settings?.cloudinaryCloudName,
+    uploadPreset: options.settings?.cloudinaryUploadPreset,
+  });
+  if (!effectiveCloud.cloudName || !effectiveCloud.uploadPreset) return null;
 
   const folder = options.isPdf ? 'school/library' : 'school/restored';
-  const signResp = await fetch('/api/cloudinary/sign', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...headers },
-    body: JSON.stringify({ folder }),
-  });
-
-  const signData = (await signResp.json().catch(() => ({}))) as {
-    signed?: boolean;
-    cloudName?: string;
-    apiKey?: string;
-    timestamp?: number;
-    folder?: string;
-    signature?: string;
-  };
-
-  const cloudName = signData.cloudName || options.settings?.cloudinaryCloudName || '';
-  const uploadPreset = options.settings?.cloudinaryUploadPreset || '';
-  if (!cloudName) return null;
-
   const fd = new FormData();
   fd.append('file', uploadBlob, uploadFileName);
-  if (signData.signed && signData.apiKey && signData.signature && signData.timestamp) {
-    fd.append('api_key', signData.apiKey);
-    fd.append('timestamp', String(signData.timestamp));
-    fd.append('folder', signData.folder || folder);
-    fd.append('signature', signData.signature);
-  } else if (uploadPreset) {
-    fd.append('upload_preset', uploadPreset);
-    fd.append('folder', folder);
-  } else {
-    return null;
-  }
+  fd.append('upload_preset', effectiveCloud.uploadPreset);
+  fd.append('folder', folder);
 
   const endpoint = options.isPdf
-    ? `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/raw/upload`
-    : `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/image/upload`;
+    ? `https://api.cloudinary.com/v1_1/${encodeURIComponent(effectiveCloud.cloudName)}/raw/upload`
+    : `https://api.cloudinary.com/v1_1/${encodeURIComponent(effectiveCloud.cloudName)}/image/upload`;
   const upResp = await fetch(endpoint, { method: 'POST', body: fd });
   if (!upResp.ok) return null;
   const upJson = (await upResp.json().catch(() => ({}))) as { secure_url?: string };
@@ -540,7 +609,6 @@ async function reuploadRestoredAssetToCloudinary(options: {
 export async function restoreFromLocalZipFile(options: {
   file: File;
   password: string;
-  portalToken?: string | null;
   folderHandle?: FileSystemDirectoryHandle | null;
   takeSafetyBackupFirst?: boolean;
   onProgress?: (msg: string, pct: number) => void;
@@ -552,8 +620,12 @@ export async function restoreFromLocalZipFile(options: {
   mediaChecked: number;
   mediaReuploaded: number;
 }> {
-  const { file, password, portalToken, onProgress } = options;
-  const headers = await buildAdminHeaders(portalToken);
+  const { file, password, onProgress } = options;
+  if (!db || !auth?.currentUser) {
+    throw new Error('Firebase authentication required to restore backups.');
+  }
+
+  await reauthenticateCurrentUser(password);
 
   let safetyBackup: LocalBackupRunResult | undefined;
   if (options.takeSafetyBackupFirst !== false) {
@@ -562,7 +634,6 @@ export async function restoreFromLocalZipFile(options: {
     safetyBackup = await runLocalYearZipBackup({
       year: curYear,
       reason: 'pre_restore',
-      portalToken,
       folderHandle: options.folderHandle,
       downloadIfNoFolder: true,
     });
@@ -595,7 +666,6 @@ export async function restoreFromLocalZipFile(options: {
     }
   }
 
-  // Check and re-upload any missing Cloudinary media from the ZIP's real media copies
   let mediaChecked = 0;
   let mediaReuploaded = 0;
   const mediaMapFile = zip.file('data/media-map.json');
@@ -624,7 +694,6 @@ export async function restoreFromLocalZipFile(options: {
             fileName: asset.zipPath.split('/').pop() || `asset.${asset.ext || 'jpg'}`,
             isPdf: asset.field === 'pdfUrl' || asset.ext === 'pdf',
             settings: settingsPayload,
-            portalToken,
           });
           if (newUrl) {
             urlReplacement.set(asset.url, newUrl);
@@ -656,56 +725,52 @@ export async function restoreFromLocalZipFile(options: {
     }
   }
 
-  // Send restore chunks (<= 60 docs per chunk so edge/server never times out)
-  const modEntries = Object.entries(modulesData).filter(([, rows]) => rows.length > 0);
-  const chunks: Array<{ settings?: SchoolSettings | null; modules: Record<string, unknown[]>; finalizeAudit?: boolean }> = [];
-  let isFirst = true;
-
-  if (settingsPayload && modEntries.length === 0) {
-    chunks.push({ settings: settingsPayload, modules: {}, finalizeAudit: true });
-  }
-
-  for (const [modKey, rows] of modEntries) {
-    for (let i = 0; i < rows.length; i += 60) {
-      const slice = rows.slice(i, i + 60);
-      chunks.push({
-        settings: isFirst ? settingsPayload : null,
-        modules: { [modKey]: slice },
-      });
-      isFirst = false;
-    }
-  }
-  if (chunks.length > 0) {
-    chunks[chunks.length - 1].finalizeAudit = true;
-  }
-
   let totalRestored = 0;
-  for (let c = 0; c < chunks.length; c += 1) {
-    const ch = chunks[c];
+  const nowTs = serverTimestamp();
+
+  if (settingsPayload) {
+    const cleanSettings: Record<string, unknown> = { ...settingsPayload };
+    delete cleanSettings.whatsappEnabled;
+    delete cleanSettings.whatsappTemplates;
+    delete cleanSettings.whatsappTemplatesDisabled;
+    delete cleanSettings.headTeacherPhone;
+    delete cleanSettings.staffAlertPhones;
+    cleanSettings.updatedBy = auth.currentUser.uid;
+    cleanSettings.updatedAt = nowTs;
+    const sBatch = writeBatch(db);
+    sBatch.set(doc(db, 'school_settings', 'main'), cleanSettings, { merge: true });
+    await sBatch.commit();
+  }
+
+  const modMap = new Map(BACKUP_MODULE_COLLECTIONS.map((m) => [m.key, m.collection]));
+  const modEntries = Object.entries(modulesData).filter(
+    ([modKey, rows]) => rows.length > 0 && modMap.has(modKey)
+  );
+
+  for (let mIdx = 0; mIdx < modEntries.length; mIdx += 1) {
+    const [modKey, rows] = modEntries[mIdx];
+    const colName = modMap.get(modKey)!;
     onProgress?.(
-      `ডেটাবেজে রিস্টোর হচ্ছে (${c + 1}/${chunks.length})...`,
-      60 + Math.round(((c + 1) / Math.max(1, chunks.length)) * 38)
+      `Firestore-এ রিস্টোর হচ্ছে (${mIdx + 1}/${modEntries.length}: ${modKey})...`,
+      60 + Math.round(((mIdx + 1) / Math.max(1, modEntries.length)) * 36)
     );
-    const resp = await fetch('/api/admin/local-backup/restore', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...headers },
-      body: JSON.stringify({
-        confirmRestore: true,
-        requirePasswordCheck: c === 0,
-        password: c === 0 ? password : '',
-        settings: ch.settings || undefined,
-        modules: ch.modules,
-        backupYear: manifest?.year || 'all',
-        backupFileName: file.name,
-        finalizeAudit: Boolean(ch.finalizeAudit),
-      }),
-    });
-    if (!resp.ok) {
-      const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-      throw new Error(errJson.error || `Restore failed at chunk ${c + 1}`);
-    }
-    for (const rows of Object.values(ch.modules)) {
-      totalRestored += rows.length;
+
+    for (let i = 0; i < rows.length; i += 350) {
+      const slice = rows.slice(i, i + 350);
+      const batch = writeBatch(db);
+      for (const row of slice) {
+        const docId = String(row.id || '').trim();
+        if (!docId) continue;
+        const copy: Record<string, unknown> = { ...row };
+        delete copy.id;
+        delete copy.guardianWhatsapp;
+        delete copy.sendWhatsapp;
+        delete copy.whatsappStatus;
+        if ('updatedAt' in copy) copy.updatedAt = nowTs;
+        batch.set(doc(db, colName, docId), copy, { merge: true });
+        totalRestored += 1;
+      }
+      await batch.commit();
     }
   }
 
@@ -723,19 +788,44 @@ export async function restoreFromLocalZipFile(options: {
 export async function fetchDeletePreview(options: {
   year: string;
   month: string;
-  portalToken?: string | null;
 }): Promise<DeletePreviewSummary> {
-  const headers = await buildAdminHeaders(options.portalToken);
-  const resp = await fetch('/api/admin/local-backup/delete-preview', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...headers },
-    body: JSON.stringify({ year: options.year, month: options.month }),
-  });
-  const data = (await resp.json().catch(() => ({}))) as DeletePreviewSummary & { error?: string };
-  if (!resp.ok) {
-    throw new Error(data.error || `Delete preview failed (HTTP ${resp.status})`);
+  if (!db) {
+    throw new Error('Firebase Firestore is not initialized.');
   }
-  return data;
+  const modules: DeletePreviewModuleItem[] = [];
+  let totalMatchedRecords = 0;
+
+  for (const mod of BACKUP_MODULE_COLLECTIONS) {
+    if (!mod.deletableByMonth) continue;
+    const snap = await getDocs(collection(db, mod.collection)).catch(() => null);
+    const docs = snap?.docs || [];
+    const matched = docs.filter((d) =>
+      matchesYearMonthStrictly(serializeValue(d.data()) as Record<string, unknown>, options.year, options.month)
+    ).length;
+    totalMatchedRecords += matched;
+    modules.push({
+      key: mod.key,
+      labelBn: mod.labelBn,
+      labelEn: mod.labelEn,
+      collection: mod.collection,
+      matchedCount: matched,
+      totalCount: docs.length,
+    });
+  }
+
+  return {
+    ok: true,
+    year: options.year,
+    month: options.month,
+    firestoreConnected: true,
+    totalMatchedRecords,
+    matchedMediaCount: 0,
+    modules,
+    protectedNotice: {
+      bn: 'শিক্ষার্থী প্রোফাইল, শিক্ষক/কর্মী, QR টোকেন, স্কুল সেটিংস, ব্যানার ও লাইব্রেরি বই সুরক্ষিত থাকবে।',
+      en: 'Student profiles, Teachers/Staff, QR Tokens, School Settings, Banners, and Library Books remain protected.',
+    },
+  };
 }
 
 export async function executeVerifiedYearMonthDelete(options: {
@@ -748,109 +838,92 @@ export async function executeVerifiedYearMonthDelete(options: {
     sha256: string;
     sizeBytes: number;
   };
-  cleanupOrphanMedia?: boolean;
-  portalToken?: string | null;
 }): Promise<{ ok: boolean; historyEntry: DeletionHistoryRecord }> {
-  const headers = await buildAdminHeaders(options.portalToken);
-  const resp = await fetch('/api/admin/local-backup/delete-execute', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...headers },
-    body: JSON.stringify(options),
-  });
-  const data = (await resp.json().catch(() => ({}))) as {
-    ok?: boolean;
-    historyEntry?: DeletionHistoryRecord;
-    error?: string;
-  };
-  if (!resp.ok || !data.historyEntry) {
-    throw new Error(data.error || `Delete execution failed (HTTP ${resp.status})`);
+  if (!db || !auth?.currentUser) {
+    throw new Error('Firebase authentication required.');
   }
-  return { ok: true, historyEntry: data.historyEntry };
-}
-
-export async function fetchDeletionHistory(
-  portalToken?: string | null
-): Promise<DeletionHistoryRecord[]> {
-  const headers = await buildAdminHeaders(portalToken);
-  const resp = await fetch('/api/admin/local-backup/history', { headers });
-  if (!resp.ok) return [];
-  const data = (await resp.json().catch(() => ({}))) as { items?: DeletionHistoryRecord[] };
-  return Array.isArray(data.items) ? data.items : [];
-}
-
-export async function listWindowsAgents(
-  portalToken?: string | null
-): Promise<WindowsBackupAgentSummary[]> {
-  const headers = await buildAdminHeaders(portalToken);
-  const resp = await fetch('/api/admin/local-backup/agent-token', { headers });
-  if (!resp.ok) return [];
-  const data = (await resp.json().catch(() => ({}))) as { agents?: WindowsBackupAgentSummary[] };
-  return Array.isArray(data.agents) ? data.agents : [];
-}
-
-export async function createWindowsAgentToken(
-  label: string,
-  portalToken?: string | null
-): Promise<{ agentId: string; token: string; label: string }> {
-  const headers = await buildAdminHeaders(portalToken);
-  const resp = await fetch('/api/admin/local-backup/agent-token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...headers },
-    body: JSON.stringify({ label }),
-  });
-  const data = (await resp.json().catch(() => ({}))) as {
-    agentId?: string;
-    token?: string;
-    label?: string;
-    error?: string;
-  };
-  if (!resp.ok || !data.token) {
-    throw new Error(data.error || 'Failed to generate Windows service token');
+  if (options.confirmText.trim().toUpperCase() !== 'DELETE') {
+    throw new Error('Confirmation text must be exactly DELETE.');
   }
+  await reauthenticateCurrentUser(options.password);
+
+  const deletedCounts: Record<string, number> = {};
+  let totalDeleted = 0;
+
+  for (const mod of BACKUP_MODULE_COLLECTIONS) {
+    if (!mod.deletableByMonth) continue;
+    const snap = await getDocs(collection(db, mod.collection)).catch(() => null);
+    const toDelete = (snap?.docs || []).filter((d) =>
+      matchesYearMonthStrictly(serializeValue(d.data()) as Record<string, unknown>, options.year, options.month)
+    );
+    deletedCounts[mod.key] = toDelete.length;
+    for (let i = 0; i < toDelete.length; i += 350) {
+      const batch = writeBatch(db);
+      toDelete.slice(i, i + 350).forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+      totalDeleted += Math.min(350, toDelete.length - i);
+    }
+  }
+
+  const historyId = `del_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const nowIso = new Date().toISOString();
+  const userSnap = await getDoc(doc(db, 'users', auth.currentUser.uid)).catch(() => null);
+  const actorRole = userSnap?.exists()
+    ? String((userSnap.data() as { role?: string }).role || 'super_admin')
+    : 'super_admin';
+
+  const hBatch = writeBatch(db);
+  hBatch.set(doc(db, 'deletion_history', historyId), {
+    targetYear: options.year,
+    targetMonth: options.month,
+    totalDeleted,
+    deletedCounts,
+    cloudinaryDestroyed: 0,
+    backupFileName: options.localBackupProof.fileName.slice(0, 240),
+    backupSha256: options.localBackupProof.sha256.slice(0, 128),
+    backupSizeBytes: Math.max(0, Math.round(options.localBackupProof.sizeBytes || 0)),
+    deletedByUid: auth.currentUser.uid,
+    deletedByEmail: auth.currentUser.email || '',
+    deletedByRole: actorRole.slice(0, 60),
+    createdAt: serverTimestamp(),
+  });
+  await hBatch.commit();
+
   return {
-    agentId: data.agentId || '',
-    token: data.token,
-    label: data.label || label,
+    ok: true,
+    historyEntry: {
+      id: historyId,
+      targetYear: options.year,
+      targetMonth: options.month,
+      totalDeleted,
+      deletedCounts,
+      cloudinaryDestroyed: 0,
+      backupFileName: options.localBackupProof.fileName,
+      backupSha256: options.localBackupProof.sha256,
+      backupSizeBytes: options.localBackupProof.sizeBytes,
+      deletedByUid: auth.currentUser.uid,
+      deletedByEmail: auth.currentUser.email || '',
+      deletedByRole: actorRole,
+      createdAt: nowIso,
+    },
   };
 }
 
-export async function revokeWindowsAgentToken(
-  agentId: string,
-  portalToken?: string | null
-): Promise<void> {
-  const headers = await buildAdminHeaders(portalToken);
-  await fetch(`/api/admin/local-backup/agent-token?id=${encodeURIComponent(agentId)}`, {
-    method: 'DELETE',
-    headers,
-  });
-}
-
-export async function checkWindowsLocalAgentStatus(): Promise<WindowsLocalAgentStatus> {
+export async function fetchDeletionHistory(): Promise<DeletionHistoryRecord[]> {
+  if (!db) return [];
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 1400);
-    const resp = await fetch('http://127.0.0.1:47890/status', { signal: controller.signal });
-    clearTimeout(timer);
-    if (!resp.ok) return { running: false };
-    const data = (await resp.json().catch(() => ({}))) as Partial<WindowsLocalAgentStatus>;
-    return {
-      running: Boolean(data.running),
-      backupDir: data.backupDir,
-      lastBackupDate: data.lastBackupDate,
-      lastBackupFile: data.lastBackupFile,
-      lastCheckedAt: data.lastCheckedAt,
-      version: data.version,
-    };
+    const snap = await getDocs(
+      query(collection(db, 'deletion_history'), orderBy('createdAt', 'desc'))
+    );
+    return snap.docs.map((d) => {
+      const data = serializeValue(d.data()) as Record<string, unknown>;
+      return {
+        ...(data as unknown as DeletionHistoryRecord),
+        id: d.id,
+        createdAt: String(data.createdAt || new Date().toISOString()),
+      };
+    });
   } catch {
-    return { running: false };
-  }
-}
-
-export async function triggerWindowsLocalAgentNow(): Promise<boolean> {
-  try {
-    const resp = await fetch('http://127.0.0.1:47890/run-now', { method: 'POST' });
-    return resp.ok;
-  } catch {
-    return false;
+    return [];
   }
 }

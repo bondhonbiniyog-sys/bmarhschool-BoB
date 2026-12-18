@@ -4,10 +4,9 @@ import { deleteDoc, doc, serverTimestamp, updateDoc, writeBatch } from 'firebase
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
 import {
-  formatWhatsappTemplate,
+  formatMessageTemplate,
   isAnyChannelTemplateEnabled,
-  isWhatsappTemplateEnabled,
-} from '../../lib/whatsappTemplates';
+} from '../../lib/schoolTemplates';
 import {
   buildInitialQueueState,
   dispatchMultiChannelNotification,
@@ -27,8 +26,6 @@ interface NoticesBannersViewProps {
   settings: SchoolSettings;
   banners: HomeBanner[];
   notices: Notice[];
-  portalToken?: string | null;
-  onPortalSyncSuccess?: () => void | Promise<void>;
   onOpenSettings: () => void;
 }
 
@@ -38,8 +35,6 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
   settings,
   banners,
   notices,
-  portalToken,
-  onPortalSyncSuccess,
   onOpenSettings,
 }) => {
   const t = useT(lang);
@@ -89,37 +84,6 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
         createdBy: user.uid,
       };
 
-      if (portalToken) {
-        const resp = await fetch('/api/portal/banners', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({
-            docId: id,
-            payload: bannerPayload,
-          }),
-        });
-        if (!resp.ok) {
-          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errJson.error || 'Failed to save banner.');
-        }
-        await onPortalSyncSuccess?.();
-        setBannerForm({
-          titleBn: '',
-          titleEn: '',
-          descriptionBn: '',
-          descriptionEn: '',
-          imageUrl: '',
-          cloudinaryPublicId: '',
-          linkUrl: '',
-          order: banners.length + 2,
-          active: true,
-        });
-        return;
-      }
-
       const now = serverTimestamp();
       const batch = writeBatch(db);
 
@@ -161,29 +125,6 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
 
   const handleToggleBanner = async (banner: HomeBanner) => {
     try {
-      if (portalToken) {
-        const resp = await fetch('/api/portal/banners', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({
-            docId: banner.id,
-            payload: {
-              ...banner,
-              active: !banner.active,
-            },
-          }),
-        });
-        if (!resp.ok) {
-          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errJson.error || 'Failed to update banner.');
-        }
-        await onPortalSyncSuccess?.();
-        return;
-      }
-
       const batch = writeBatch(db);
       batch.update(doc(db, 'home_banners', banner.id), {
         active: !banner.active,
@@ -197,23 +138,6 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
 
   const handleDeleteBanner = async (id: string) => {
     try {
-      if (portalToken) {
-        const resp = await fetch('/api/portal/banners', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({ action: 'delete', docId: id }),
-        });
-        if (!resp.ok) {
-          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errJson.error || 'Failed to delete banner.');
-        }
-        await onPortalSyncSuccess?.();
-        return;
-      }
-
       await deleteDoc(doc(db, 'home_banners', id));
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, `home_banners/${id}`);
@@ -241,37 +165,6 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
         createdBy: user.uid,
       };
 
-      if (portalToken) {
-        const resp = await fetch('/api/portal/notices', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({
-            docId: id,
-            payload: noticePayload,
-          }),
-        });
-        if (!resp.ok) {
-          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errJson.error || 'Failed to publish notice.');
-        }
-        await onPortalSyncSuccess?.();
-        setNoticeForm({
-          titleBn: '',
-          titleEn: '',
-          bodyBn: '',
-          bodyEn: '',
-          category: 'General',
-          audience: 'All',
-          pinned: false,
-          imageUrl: '',
-          cloudinaryPublicId: '',
-        });
-        return;
-      }
-
       const now = serverTimestamp();
       const batch = writeBatch(db);
 
@@ -281,9 +174,9 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
         updatedAt: now,
       });
 
-      // Queue Notice Notification (SRS §8.3 & §22.3)
+      // Queue Notice Notification
       const noticeMsgBn = (
-        formatWhatsappTemplate('noticeAlertBn', settings, {
+        formatMessageTemplate('noticeAlertBn', settings, {
           title: noticeForm.titleBn,
           date: publishDate,
           category: noticeForm.category,
@@ -292,13 +185,9 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
         }) || `নতুন নোটিশ: ${noticeForm.titleBn}`
       ).slice(0, 1000);
       const anyNoticeOn = isAnyChannelTemplateEnabled('noticeAlertBn', settings);
-      const waNoticeOn = isWhatsappTemplateEnabled('noticeAlertBn', settings);
       const noticeEventId = `notif_notice_${id}`;
       if (anyNoticeOn) {
-        const qState = buildInitialQueueState(settings, {
-          allowWhatsapp: waNoticeOn,
-          hasPhone: true,
-        });
+        const qState = buildInitialQueueState(settings);
         batch.set(doc(db, 'notification_queue', noticeEventId), {
           eventId: noticeEventId,
           recipientName: `Audience: ${noticeForm.audience}`,
@@ -334,21 +223,18 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
           titleBn: noticeForm.titleBn.trim() || 'নতুন নোটিশ',
           messageBn: noticeMsgBn,
           audience: noticeForm.audience as 'All' | 'Teachers' | 'Students' | 'Guardians',
-          skipWhatsapp: true,
         }).then((mcRes) => {
           const patch: Record<string, unknown> = {
             messengerStatus: mcRes.messengerStatus || (settings.messengerEnabled ? 'Failed' : 'None'),
             pushStatus: mcRes.pushStatus || (settings.pushEnabled ? 'Failed' : 'None'),
-            updatedAt: serverTimestamp(),
-          };
-          if (!waNoticeOn) {
-            patch.status =
+            status:
               mcRes.messengerStatus === 'Sent' || mcRes.pushStatus === 'Sent'
                 ? 'Sent'
                 : mcRes.messengerStatus === 'Failed' || mcRes.pushStatus === 'Failed'
                   ? 'Failed'
-                  : 'Pending';
-          }
+                  : 'Pending',
+            updatedAt: serverTimestamp(),
+          };
           void updateDoc(doc(db, 'notification_queue', noticeEventId), patch).catch(() => {});
         });
       }
@@ -372,23 +258,6 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
 
   const handleDeleteNotice = async (id: string) => {
     try {
-      if (portalToken) {
-        const resp = await fetch('/api/portal/notices', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({ action: 'delete', docId: id }),
-        });
-        if (!resp.ok) {
-          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errJson.error || 'Failed to delete notice.');
-        }
-        await onPortalSyncSuccess?.();
-        return;
-      }
-
       await deleteDoc(doc(db, 'notices', id));
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, `notices/${id}`);

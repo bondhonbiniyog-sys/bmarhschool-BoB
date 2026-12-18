@@ -19,7 +19,7 @@ import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { enqueueOperation } from '../../lib/offlineSync';
 import { useT } from '../../i18n/translations';
-import { getSchoolClassOptions } from '../../lib/whatsappTemplates';
+import { getSchoolClassOptions } from '../../lib/schoolTemplates';
 import { uploadPdfToCloudinary } from '../../lib/cloudinary';
 import { CloudinaryImageUpload } from '../CloudinaryImageUpload';
 import type {
@@ -39,8 +39,6 @@ interface LibraryViewProps {
   books: LibraryBook[];
   myStudents: StudentPrivateRecord[];
   isOffline?: boolean;
-  portalToken?: string | null;
-  isCredentialSession?: boolean;
   onOpenSettings: () => void;
   onPendingChanged?: () => void | Promise<void>;
   onLocalBooksChange?: React.Dispatch<React.SetStateAction<LibraryBook[]>>;
@@ -70,8 +68,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   books,
   myStudents,
   isOffline = false,
-  portalToken,
-  isCredentialSession = false,
   onOpenSettings,
   onPendingChanged,
   onLocalBooksChange,
@@ -112,7 +108,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   });
 
   const canManage =
-    !isCredentialSession &&
     ['super_admin', 'school_admin', 'head_teacher', 'teacher'].includes(user.role);
   const isStaff = !['student', 'parent', 'scanner'].includes(user.role);
   const studentClassNames = new Set(myStudents.map((s) => s.className).filter(Boolean));
@@ -220,99 +215,31 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     setPdfProgress(5);
     setPdfStorageNote(null);
     try {
-      try {
-        const cldResult = await uploadPdfToCloudinary({
-          file,
-          folder: 'school/library',
-          cloudName: settings.cloudinaryCloudName,
-          uploadPreset: settings.cloudinaryUploadPreset,
-          onProgress: (pct) => setPdfProgress(pct),
-        });
-        setForm((prev) => ({
-          ...prev,
-          pdfUrl: cldResult.secureUrl,
-          pdfFileName: file.name,
-          pdfSizeBytes: cldResult.bytes || file.size,
-        }));
-        setPdfStorageNote(
-          lang === 'bn' ? 'PDF Cloudinary-তে সংরক্ষিত হয়েছে।' : 'PDF saved to Cloudinary.'
-        );
-        return;
-      } catch (cldErr) {
-        const msg = cldErr instanceof Error ? cldErr.message : '';
-        if (msg !== 'CLOUDINARY_NOT_CONFIGURED') {
-          throw cldErr;
-        }
-      }
-
-      const idToken = await auth.currentUser?.getIdToken().catch(() => null);
-      if (!idToken) {
-        throw new Error(
-          lang === 'bn'
-            ? 'Cloudinary সেট করা নেই অথবা সক্রিয় লগইন সেশন পাওয়া যায়নি।'
-            : 'Cloudinary is not configured or active sign-in is required.'
-        );
-      }
-
-      const arrayBuf = await file.arrayBuffer();
-      const uploaded = await new Promise<{
-        pdfUrl: string;
-        fileName: string;
-        sizeBytes: number;
-        storage?: 'cloudinary' | 'local';
-      }>((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        xhr.open('POST', '/api/library/upload-pdf');
-        xhr.setRequestHeader('Content-Type', 'application/pdf');
-        xhr.setRequestHeader('Authorization', `Bearer ${idToken}`);
-        xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
-
-        xhr.upload.onprogress = (evt) => {
-          if (evt.lengthComputable) {
-            setPdfProgress(Math.round((evt.loaded / evt.total) * 100));
-          }
-        };
-
-        xhr.onload = () => {
-          if (xhr.status >= 200 && xhr.status < 300) {
-            try {
-              resolve(JSON.parse(xhr.responseText));
-            } catch {
-              reject(new Error('Invalid server response.'));
-            }
-          } else {
-            let msg = `PDF upload failed (${xhr.status})`;
-            try {
-              const parsed = JSON.parse(xhr.responseText) as { error?: string };
-              if (parsed.error) msg = parsed.error;
-            } catch {
-              // ignore
-            }
-            reject(new Error(msg));
-          }
-        };
-
-        xhr.onerror = () => reject(new Error('Network error during PDF upload.'));
-        xhr.send(arrayBuf);
+      const cldResult = await uploadPdfToCloudinary({
+        file,
+        folder: 'school/library',
+        cloudName: settings.cloudinaryCloudName,
+        uploadPreset: settings.cloudinaryUploadPreset,
+        onProgress: (pct) => setPdfProgress(pct),
       });
-
       setForm((prev) => ({
         ...prev,
-        pdfUrl: uploaded.pdfUrl,
-        pdfFileName: decodeURIComponent(uploaded.fileName || file.name),
-        pdfSizeBytes: uploaded.sizeBytes || file.size,
+        pdfUrl: cldResult.secureUrl,
+        pdfFileName: file.name,
+        pdfSizeBytes: cldResult.bytes || file.size,
       }));
       setPdfStorageNote(
-        uploaded.storage === 'cloudinary'
-          ? lang === 'bn'
-            ? 'PDF Cloudinary-তে সংরক্ষিত হয়েছে।'
-            : 'PDF saved to Cloudinary.'
-          : lang === 'bn'
-            ? 'Cloudinary কনফিগার না থাকায় সার্ভারে সংরক্ষিত হয়েছে (Cloudinary সেটআপে গেলে ক্লাউডে সেভ হবে)।'
-            : 'Saved on local server (configure Cloudinary in Settings for cloud storage).'
+        lang === 'bn' ? 'PDF Cloudinary-তে সংরক্ষিত হয়েছে।' : 'PDF saved to Cloudinary.'
       );
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'PDF upload failed.');
+      const rawMsg = err instanceof Error ? err.message : 'PDF upload failed.';
+      setFormError(
+        rawMsg === 'CLOUDINARY_NOT_CONFIGURED'
+          ? lang === 'bn'
+            ? 'PDF আপলোডের জন্য অনুগ্রহ করে Settings-এ Cloudinary Cloud Name ও Upload Preset সেট করুন।'
+            : 'Please configure Cloudinary Cloud Name and Upload Preset in Settings before uploading PDFs.'
+          : rawMsg
+      );
     } finally {
       setPdfUploading(false);
     }
@@ -518,7 +445,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       return book.pdfUrl;
     }
 
-    const token = portalToken || (await auth.currentUser?.getIdToken().catch(() => null));
+    const token = await auth.currentUser?.getIdToken().catch(() => null);
     if (!token) {
       throw new Error(
         lang === 'bn' ? 'PDF পড়ার জন্য লগইন টোকেন পাওয়া যায়নি।' : 'Authentication token required.'
@@ -1013,7 +940,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 <input
                   value={form.pdfUrl}
                   onChange={(e) => setForm({ ...form, pdfUrl: e.target.value })}
-                  placeholder="/api/library/pdf/... or https://..."
+                  placeholder="https://res.cloudinary.com/.../document.pdf"
                   className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
                 />
               </div>

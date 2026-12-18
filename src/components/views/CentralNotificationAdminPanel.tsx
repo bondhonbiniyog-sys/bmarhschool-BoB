@@ -20,7 +20,12 @@ import {
   getDefaultNotificationPolicy,
   getSchoolClassOptions,
   resolveMessageTypeConfig,
-} from '../../lib/whatsappTemplates';
+} from '../../lib/schoolTemplates';
+import {
+  previewAnnouncementRecipients,
+  retryDeliveryLogInFirestore,
+  sendOfficialAnnouncementInFirestore,
+} from '../../lib/firestoreMessenger';
 import type {
   AnnouncementAudienceType,
   CentralMessengerBootstrapResponse,
@@ -31,16 +36,17 @@ import type {
   SchoolNotificationPolicy,
   SchoolSettings,
   StudentPrivateRecord,
+  UserAccount,
 } from '../../types/school';
 
 interface CentralNotificationAdminPanelProps {
   lang: Language;
+  user: UserAccount;
   settings: SchoolSettings;
   students: StudentPrivateRecord[];
   bootstrap: CentralMessengerBootstrapResponse | null;
   onRefreshBootstrap: () => Promise<void>;
   onSavePolicy: (nextPolicy: SchoolNotificationPolicy) => Promise<void>;
-  getAuthHeaders: () => Promise<Record<string, string>>;
 }
 
 const ROLE_CHOICES = [
@@ -54,12 +60,12 @@ const ROLE_CHOICES = [
 
 export const CentralNotificationAdminPanel: React.FC<CentralNotificationAdminPanelProps> = ({
   lang,
+  user,
   settings,
   students,
   bootstrap,
   onRefreshBootstrap,
   onSavePolicy,
-  getAuthHeaders,
 }) => {
   const [policy, setPolicy] = useState<SchoolNotificationPolicy>(() => {
     const def = getDefaultNotificationPolicy();
@@ -181,37 +187,22 @@ export const CentralNotificationAdminPanel: React.FC<CentralNotificationAdminPan
     }
   };
 
-  const handlePreviewAnnouncement = async () => {
+  const handlePreviewAnnouncement = () => {
     setBanner(null);
-    try {
-      const headers = await getAuthHeaders();
-      const resp = await fetch('/api/central-messenger/announcement/preview', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...headers },
-        body: JSON.stringify({
-          audience: audienceType,
-          targetClass,
-          targetSection,
-          selectedIds: selectedStudentIds,
-        }),
-      });
-      const resJson = (await resp.json().catch(() => ({}))) as {
-        ok?: boolean;
-        recipientCount?: number;
-        previewNames?: { name: string; role: string }[];
-        error?: string;
-      };
-      if (!resp.ok || !resJson.ok) {
-        setBanner({ ok: false, text: resJson.error || 'Preview failed' });
-        return;
-      }
-      setPreviewResult({
-        recipientCount: resJson.recipientCount || 0,
-        sampleRecipients: resJson.previewNames || [],
-      });
-    } catch {
-      setBanner({ ok: false, text: 'Network error previewing audience.' });
-    }
+    const matched = previewAnnouncementRecipients({
+      audienceType,
+      targetClass,
+      targetSection,
+      targetStudentIds: selectedStudentIds,
+      directory: bootstrap?.directory || [],
+    });
+    setPreviewResult({
+      recipientCount: matched.length,
+      sampleRecipients: matched.slice(0, 8).map((r) => ({
+        name: r.nameBn || r.nameEn,
+        role: r.role,
+      })),
+    });
   };
 
   const handleSendOfficialAnnouncement = async (e: React.FormEvent) => {
@@ -229,30 +220,21 @@ export const CentralNotificationAdminPanel: React.FC<CentralNotificationAdminPan
     }
     setSendingAnn(true);
     try {
-      const headers = await getAuthHeaders();
-      const resp = await fetch('/api/central-messenger/announcement', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...headers },
-        body: JSON.stringify({
-          audience: audienceType,
-          targetClass,
-          targetSection,
-          selectedIds: selectedStudentIds,
-          titleBn: annTitleBn.trim(),
-          titleEn: annTitleBn.trim(),
-          bodyBn: check.text,
-          bodyEn: check.text,
-          sendPush: annPush,
-          showPopup: annPopup,
-        }),
+      const resJson = await sendOfficialAnnouncementInFirestore({
+        actor: user,
+        settings,
+        directory: bootstrap?.directory || [],
+        title: annTitleBn.trim(),
+        body: check.text,
+        audienceType,
+        targetClass,
+        targetSection,
+        targetStudentIds: selectedStudentIds,
+        sendPush: annPush,
+        showPopup: annPopup,
       });
-      const resJson = (await resp.json().catch(() => ({}))) as {
-        ok?: boolean;
-        recipientCount?: number;
-        error?: string;
-      };
-      if (!resp.ok || !resJson.ok) {
-        setBanner({ ok: false, text: resJson.error || 'Announcement failed' });
+      if (!resJson.ok) {
+        setBanner({ ok: false, text: 'Announcement failed' });
         return;
       }
       setAnnTitleBn('');
@@ -266,8 +248,11 @@ export const CentralNotificationAdminPanel: React.FC<CentralNotificationAdminPan
             : `Official school announcement published to ${resJson.recipientCount || 0} recipients.`,
       });
       await onRefreshBootstrap();
-    } catch {
-      setBanner({ ok: false, text: 'Network error sending announcement.' });
+    } catch (err) {
+      setBanner({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Error sending announcement to Firestore.',
+      });
     } finally {
       setSendingAnn(false);
     }
@@ -276,22 +261,17 @@ export const CentralNotificationAdminPanel: React.FC<CentralNotificationAdminPan
   const handleRetryLog = async (logId: string) => {
     setRetryingLogId(logId);
     try {
-      const headers = await getAuthHeaders();
-      const resp = await fetch('/api/central-messenger/retry', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...headers },
-        body: JSON.stringify({ logId }),
+      await retryDeliveryLogInFirestore(logId);
+      setBanner({
+        ok: true,
+        text: lang === 'bn' ? 'ব্যর্থ বার্তা পুনরায় পাঠানো হয়েছে।' : 'Failed message retried.',
       });
-      const resJson = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
-      if (!resp.ok || !resJson.ok) {
-        setBanner({ ok: false, text: resJson.error || 'Retry failed' });
-      } else {
-        setBanner({
-          ok: true,
-          text: lang === 'bn' ? 'ব্যর্থ বার্তা পুনরায় পাঠানো হয়েছে।' : 'Failed message retried.',
-        });
-      }
       await onRefreshBootstrap();
+    } catch (err) {
+      setBanner({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Retry failed',
+      });
     } finally {
       setRetryingLogId(null);
     }

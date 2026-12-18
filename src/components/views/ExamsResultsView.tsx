@@ -14,13 +14,12 @@ import { deleteDoc, doc, getDoc, serverTimestamp, updateDoc, writeBatch } from '
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
 import {
-  formatWhatsappTemplate,
+  formatMessageTemplate,
   getConfiguredSubjectsEntry,
   getSchoolClassOptions,
   getSubjectsForClass,
   isAnyChannelTemplateEnabled,
-  isWhatsappTemplateEnabled,
-} from '../../lib/whatsappTemplates';
+} from '../../lib/schoolTemplates';
 import {
   buildInitialQueueState,
   dispatchMultiChannelNotification,
@@ -41,9 +40,7 @@ interface ExamsResultsViewProps {
   settings: SchoolSettings;
   students: StudentPrivateRecord[];
   examMarks: ExamMark[];
-  portalToken?: string | null;
   isOffline?: boolean;
-  onPortalSyncSuccess?: () => void | Promise<void>;
   onPendingChanged?: () => void | Promise<void>;
   onLocalExamMarksChange?: React.Dispatch<React.SetStateAction<ExamMark[]>>;
 }
@@ -119,9 +116,7 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
   settings,
   students,
   examMarks,
-  portalToken,
   isOffline = false,
-  onPortalSyncSuccess,
   onPendingChanged,
   onLocalExamMarksChange,
 }) => {
@@ -328,7 +323,7 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
         recordedBy: matchedLocal?.recordedBy || actorUid,
       };
 
-      if (effectiveOffline && !portalToken) {
+      if (effectiveOffline) {
         const { id: _dropId, ...markPayload } = markRecordBase;
         void _dropId;
         await enqueueOperation({
@@ -351,61 +346,6 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
           lang === 'bn'
             ? `অফলাইন কিউতে ${stu.nameBn}-এর ${cleanSubject} নম্বর সংরক্ষিত হয়েছে।`
             : `Queued ${cleanSubject} marks offline for ${stu.nameEn}.`
-        );
-        return;
-      }
-
-      if (portalToken) {
-        const { id: _dropId, ...payload } = markRecordBase;
-        void _dropId;
-        const resp = await fetch('/api/portal/exam-marks', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({ items: [{ docId: targetDocId, payload }] }),
-        });
-        if (!resp.ok) {
-          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errJson.error || 'Failed to save exam mark.');
-        }
-        await onPortalSyncSuccess?.();
-        if (effectivePublished && stu.guardianOptIn && isAnyChannelTemplateEnabled('examResultBn', settings)) {
-          const msgBn = formatWhatsappTemplate('examResultBn', settings, {
-            name: stu.nameBn || stu.nameEn,
-            className: stu.className,
-            examName: cleanExamBn,
-            subject: cleanSubject,
-            marks: String(safeObtained),
-            fullMarks: String(safeFull),
-            grade,
-            gpa: gpa.toFixed(2),
-            school: settings.nameBn,
-          });
-          void dispatchMultiChannelNotification({
-            settings,
-            portalToken,
-            targetType: 'student',
-            studentId: stu.id,
-            psid: stu.guardianMessengerId,
-            recipientName: stu.guardianName || stu.nameBn,
-            recipientPhone: stu.guardianWhatsapp || stu.guardianPhone,
-            titleBn: 'পরীক্ষার ফলাফল প্রকাশ',
-            messageBn: msgBn,
-            moduleType: 'Exam Result',
-            subject: `${cleanExamBn} — ${cleanSubject}`,
-            studentCode: stu.studentCode,
-            studentName: stu.nameBn || stu.nameEn,
-            guardianName: stu.guardianName,
-            sentByName: user.displayName,
-            sentByRole: user.role,
-          });
-        }
-        setSavedNotice(
-          lang === 'bn'
-            ? `${stu.nameBn}-এর ${cleanSubject} নম্বর সংরক্ষিত হয়েছে এবং প্রোফাইল মার্কশিটে যুক্ত হয়েছে।`
-            : `Saved ${cleanSubject} marks for ${stu.nameEn}. Updated student marksheet.`
         );
         return;
       }
@@ -485,7 +425,7 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
         stu.guardianOptIn &&
         isAnyChannelTemplateEnabled('examResultBn', settings);
       const examMsgBn = shouldNotifyExam
-        ? formatWhatsappTemplate('examResultBn', settings, {
+        ? formatMessageTemplate('examResultBn', settings, {
             name: stu.nameBn || stu.nameEn,
             className: stu.className,
             examName: cleanExamBn,
@@ -497,13 +437,10 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
             school: settings.nameBn,
           })
         : '';
-      const phone = stu.guardianWhatsapp || stu.guardianPhone || '';
+      const phone = stu.guardianPhone || '';
       const notifId = `notif_exam_${targetDocId}_${Date.now()}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
       if (shouldNotifyExam && examMsgBn) {
-        const initState = buildInitialQueueState(settings, {
-          allowWhatsapp: isWhatsappTemplateEnabled('examResultBn', settings),
-          hasPhone: Boolean(phone),
-        });
+        const initState = buildInitialQueueState(settings);
         batch.set(doc(db, 'notification_queue', notifId), {
           eventId: targetDocId,
           recipientName: (stu.guardianName || stu.nameBn || 'Guardian').slice(0, 160),
@@ -546,7 +483,12 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
           sentByRole: user.role,
         }).then((mcRes) => {
           void updateDoc(doc(db, 'notification_queue', notifId), {
-            ...(mcRes.whatsappStatus && mcRes.whatsappStatus !== 'None' ? { status: mcRes.whatsappStatus } : {}),
+            status:
+              mcRes.messengerStatus === 'Sent' || mcRes.pushStatus === 'Sent'
+                ? 'Sent'
+                : mcRes.messengerStatus === 'Failed' || mcRes.pushStatus === 'Failed'
+                  ? 'Failed'
+                  : 'Pending',
             messengerStatus: mcRes.messengerStatus || (settings.messengerEnabled ? 'Failed' : 'None'),
             pushStatus: mcRes.pushStatus || (settings.pushEnabled ? 'Failed' : 'None'),
             updatedAt: serverTimestamp(),
@@ -560,7 +502,7 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
           : `Saved ${cleanSubject} marks for ${stu.nameEn}. Updated student marksheet.`
       );
     } catch (err) {
-      if (effectiveOffline && !portalToken) {
+      if (effectiveOffline) {
         const safeFull = Math.min(1000, Math.max(1, Number.isFinite(fullMarks) ? Number(fullMarks) : 100));
         const safePass = Math.min(1000, Math.max(0, Number.isFinite(passMarks) ? Number(passMarks) : 33));
         const safeObtained = Math.min(1000, Math.max(0, Number.isFinite(marksObtained) ? Number(marksObtained) : 0));
@@ -610,11 +552,7 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
         return;
       }
 
-      if (portalToken) {
-        setSaveError(err instanceof Error ? err.message : 'Failed to save marks.');
-      } else {
-        handleFirestoreError(err, OperationType.WRITE, 'exam_marks');
-      }
+      handleFirestoreError(err, OperationType.WRITE, 'exam_marks');
     } finally {
       setSaving(false);
     }
@@ -646,7 +584,7 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
     if (drafts.length === 0) return;
     setBusyAction(true);
     try {
-      if (effectiveOffline && !portalToken) {
+      if (effectiveOffline) {
         const draftIds = new Set(drafts.map((d) => d.id));
         for (const d of drafts) {
           await enqueueOperation({
@@ -669,66 +607,6 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
           lang === 'bn'
             ? `অফলাইন কিউতে ${drafts.length}টি ফলাফল প্রকাশ মার্ক করা হয়েছে।`
             : `Queued ${drafts.length} mark record(s) for publish offline.`
-        );
-        return;
-      }
-
-      if (portalToken) {
-        const resp = await fetch('/api/portal/exam-marks', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({
-            items: drafts.map((m) => ({
-              docId: m.id,
-              payload: { ...m, published: true },
-            })),
-          }),
-        });
-        if (!resp.ok) {
-          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errJson.error || 'Failed to publish draft marks.');
-        }
-        await onPortalSyncSuccess?.();
-        const firstDraft = drafts[0];
-        const stu = students.find((s) => s.id === firstDraft.studentId);
-        if (stu && stu.guardianOptIn && isAnyChannelTemplateEnabled('examResultBn', settings)) {
-          const summaryMsg = formatWhatsappTemplate('examResultBn', settings, {
-            name: stu.nameBn || stu.nameEn,
-            className: stu.className,
-            examName: firstDraft.examNameBn,
-            subject: drafts.map((d) => d.subject).slice(0, 4).join(', '),
-            marks: String(drafts.reduce((acc, d) => acc + d.marksObtained, 0)),
-            fullMarks: String(drafts.reduce((acc, d) => acc + d.fullMarks, 0)),
-            grade: firstDraft.grade,
-            gpa: (drafts.reduce((acc, d) => acc + d.gpa, 0) / drafts.length).toFixed(2),
-            school: settings.nameBn,
-          });
-          void dispatchMultiChannelNotification({
-            settings,
-            portalToken,
-            targetType: 'student',
-            studentId: stu.id,
-            psid: stu.guardianMessengerId,
-            recipientName: stu.guardianName || stu.nameBn,
-            recipientPhone: stu.guardianWhatsapp || stu.guardianPhone,
-            titleBn: 'পরীক্ষার ফলাফল প্রকাশ',
-            messageBn: summaryMsg,
-            moduleType: 'Exam Result',
-            subject: firstDraft.examNameBn,
-            studentCode: stu.studentCode,
-            studentName: stu.nameBn || stu.nameEn,
-            guardianName: stu.guardianName,
-            sentByName: user.displayName,
-            sentByRole: user.role,
-          });
-        }
-        setSavedNotice(
-          lang === 'bn'
-            ? `${drafts.length}টি ফলাফল অনুমোদন ও প্রকাশ করা হয়েছে।`
-            : `Published ${drafts.length} mark record(s).`
         );
         return;
       }
@@ -768,7 +646,7 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
         .replace(/[^a-zA-Z0-9_-]/g, '_')
         .slice(0, 120);
       const pubMsgBn = canNotifyPub && stuPub
-        ? formatWhatsappTemplate('examResultBn', settings, {
+        ? formatMessageTemplate('examResultBn', settings, {
             name: stuPub.nameBn || stuPub.nameEn,
             className: stuPub.className,
             examName: drafts[0].examNameBn,
@@ -781,11 +659,8 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
           })
         : '';
       if (canNotifyPub && stuPub && pubMsgBn) {
-        const phone = stuPub.guardianWhatsapp || stuPub.guardianPhone || '';
-        const initState = buildInitialQueueState(settings, {
-          allowWhatsapp: isWhatsappTemplateEnabled('examResultBn', settings),
-          hasPhone: Boolean(phone),
-        });
+        const phone = stuPub.guardianPhone || '';
+        const initState = buildInitialQueueState(settings);
         logBatch.set(doc(db, 'notification_queue', pubNotifId), {
           eventId: drafts[0].id,
           recipientName: (stuPub.guardianName || stuPub.nameBn || 'Guardian').slice(0, 160),
@@ -814,7 +689,7 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
           studentId: stuPub.id,
           psid: stuPub.guardianMessengerId,
           recipientName: stuPub.guardianName || stuPub.nameBn,
-          recipientPhone: stuPub.guardianWhatsapp || stuPub.guardianPhone,
+          recipientPhone: stuPub.guardianPhone,
           titleBn: 'পরীক্ষার ফলাফল প্রকাশ',
           messageBn: pubMsgBn,
           moduleType: 'Exam Result',
@@ -826,7 +701,12 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
           sentByRole: user.role,
         }).then((mcRes) => {
           void updateDoc(doc(db, 'notification_queue', pubNotifId), {
-            ...(mcRes.whatsappStatus && mcRes.whatsappStatus !== 'None' ? { status: mcRes.whatsappStatus } : {}),
+            status:
+              mcRes.messengerStatus === 'Sent' || mcRes.pushStatus === 'Sent'
+                ? 'Sent'
+                : mcRes.messengerStatus === 'Failed' || mcRes.pushStatus === 'Failed'
+                  ? 'Failed'
+                  : 'Pending',
             messengerStatus: mcRes.messengerStatus || (settings.messengerEnabled ? 'Failed' : 'None'),
             pushStatus: mcRes.pushStatus || (settings.pushEnabled ? 'Failed' : 'None'),
             updatedAt: serverTimestamp(),
@@ -839,11 +719,7 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
           : `Published ${drafts.length} mark record(s).`
       );
     } catch (err) {
-      if (portalToken) {
-        setSaveError(err instanceof Error ? err.message : 'Failed to publish marks.');
-      } else {
-        handleFirestoreError(err, OperationType.UPDATE, 'exam_marks');
-      }
+      handleFirestoreError(err, OperationType.UPDATE, 'exam_marks');
     } finally {
       setBusyAction(false);
     }
@@ -853,7 +729,7 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
     if (!isAdmin) return;
     setBusyAction(true);
     try {
-      if (effectiveOffline && !portalToken) {
+      if (effectiveOffline) {
         await enqueueOperation({
           type: 'exam_mark',
           action: 'delete',
@@ -867,29 +743,6 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
           lang === 'bn'
             ? `অফলাইনে ${mark.subject}-এর নম্বর ডিলিট কিউ করা হয়েছে।`
             : `Queued ${mark.subject} mark deletion offline.`
-        );
-        return;
-      }
-
-      if (portalToken) {
-        const resp = await fetch('/api/portal/exam-marks', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({ deleteIds: [mark.id] }),
-        });
-        if (!resp.ok) {
-          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errJson.error || 'Failed to delete mark entry.');
-        }
-        await onPortalSyncSuccess?.();
-        setConfirmDeleteMarkId(null);
-        setSavedNotice(
-          lang === 'bn'
-            ? `${mark.subject}-এর নম্বর মুছে ফেলা হয়েছে।`
-            : `Deleted ${mark.subject} mark entry.`
         );
         return;
       }
@@ -918,11 +771,7 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
           : `Deleted ${mark.subject} mark entry.`
       );
     } catch (err) {
-      if (portalToken) {
-        setSaveError(err instanceof Error ? err.message : 'Failed to delete mark.');
-      } else {
-        handleFirestoreError(err, OperationType.DELETE, `exam_marks/${mark.id}`);
-      }
+      handleFirestoreError(err, OperationType.DELETE, `exam_marks/${mark.id}`);
     } finally {
       setBusyAction(false);
     }

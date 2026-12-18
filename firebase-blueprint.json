@@ -72,18 +72,15 @@
         "holidayDates": { "type": "array" },
         "cloudinaryCloudName": { "type": "string", "maxLength": 120 },
         "cloudinaryUploadPreset": { "type": "string", "maxLength": 120 },
-        "whatsappEnabled": { "type": "boolean" },
         "messengerEnabled": { "type": "boolean" },
         "pushEnabled": { "type": "boolean" },
         "messengerPageUsername": { "type": "string", "maxLength": 160 },
         "messengerEnforce24hWindow": { "type": "boolean" },
         "messengerAllowTagFallback": { "type": "boolean" },
-        "messengerDefaultTag": { "type": "string", "maxLength": 60 },
+        "messengerDefaultTag": { "type": "string", "maxLength": 80 },
         "pushConfig": { "type": "object" },
-        "headTeacherPhone": { "type": "string", "maxLength": 40 },
-        "staffAlertPhones": { "type": "string", "maxLength": 300 },
-        "whatsappTemplates": { "type": "object" },
-        "whatsappTemplatesDisabled": { "type": "object" },
+        "messageTemplates": { "type": "object" },
+        "messageTemplatesDisabled": { "type": "object" },
         "notificationPolicy": { "type": "object" },
         "classSubjects": { "type": "object" },
         "rolePermissions": { "type": "object" },
@@ -91,7 +88,7 @@
         "updatedBy": { "type": "string", "maxLength": 128 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["nameBn", "nameEn", "eiin", "academicYear", "duplicateScanWindowSec", "whatsappEnabled", "updatedBy", "updatedAt"]
+      "required": ["nameBn", "nameEn", "eiin", "academicYear", "duplicateScanWindowSec", "updatedBy", "updatedAt"]
     },
     "SchoolSummary": {
       "title": "SchoolSummary",
@@ -207,7 +204,6 @@
         "guardianName": { "type": "string", "maxLength": 160 },
         "guardianRelation": { "type": "string", "maxLength": 60 },
         "guardianPhone": { "type": "string", "maxLength": 40 },
-        "guardianWhatsapp": { "type": "string", "maxLength": 40 },
         "guardianFacebookUrl": { "type": "string", "maxLength": 500 },
         "guardianMessengerId": { "type": "string", "maxLength": 128 },
         "pushTokens": { "type": "array" },
@@ -473,14 +469,14 @@
     },
     "NotificationQueueItem": {
       "title": "NotificationQueueItem",
-      "description": "Multi-channel notification delivery log and queue (WhatsApp, Facebook Messenger, Push Notification).",
+      "description": "Multi-channel notification delivery log and queue (Facebook Messenger, FCM Push Notification).",
       "type": "object",
       "properties": {
         "eventId": { "type": "string", "maxLength": 128 },
         "recipientName": { "type": "string", "maxLength": 160 },
         "recipientPhone": { "type": "string", "maxLength": 40 },
         "studentId": { "type": "string", "maxLength": 128 },
-        "channel": { "type": "string", "enum": ["WhatsApp", "Messenger", "Push", "Both", "All"] },
+        "channel": { "type": "string", "enum": ["Messenger", "Push", "Both", "All"] },
         "templateType": { "type": "string", "enum": ["Attendance_Entry", "Attendance_Exit_Evaluation", "Daily_Evaluation", "Absent", "Exam_Result", "Notice", "Fee_Update", "Direct_Message"] },
         "messageBn": { "type": "string", "maxLength": 1000 },
         "messageEn": { "type": "string", "maxLength": 1000 },
@@ -527,14 +523,12 @@
         "recipientPhone": { "type": "string", "maxLength": 40 },
         "subject": { "type": "string", "maxLength": 160 },
         "body": { "type": "string", "maxLength": 1500 },
-        "sendWhatsapp": { "type": "boolean" },
-        "whatsappStatus": { "type": "string", "enum": ["None", "Pending", "Sent", "Failed"] },
         "messengerStatus": { "type": "string", "enum": ["None", "Pending", "Sent", "Failed"] },
         "pushStatus": { "type": "string", "enum": ["None", "Pending", "Sent", "Failed"] },
         "read": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["senderUid", "senderName", "senderRole", "recipientType", "recipientId", "recipientName", "subject", "body", "sendWhatsapp", "whatsappStatus", "read", "createdAt"]
+      "required": ["senderUid", "senderName", "senderRole", "recipientType", "recipientId", "recipientName", "subject", "body", "read", "createdAt"]
     },
     "LibraryBook": {
       "title": "LibraryBook",
@@ -860,7 +854,7 @@
       "properties": {
         "messageTypeKey": { "type": "string", "maxLength": 60 },
         "category": { "type": "string", "maxLength": 60 },
-        "channel": { "type": "string", "enum": ["in_app", "web_push", "fcm_v1", "whatsapp", "fb_messenger"] },
+        "channel": { "type": "string", "enum": ["in_app", "web_push", "fcm_v1", "fb_messenger"] },
         "recipientUid": { "type": "string", "maxLength": 128 },
         "recipientName": { "type": "string", "maxLength": 160 },
         "studentId": { "type": "string", "maxLength": 128 },
@@ -970,7 +964,7 @@
     },
     "/notification_queue/{notifId}": {
       "schema": { "$ref": "#/entities/NotificationQueueItem" },
-      "description": "Multi-channel notification queue and delivery status (WhatsApp, Messenger, Push)."
+      "description": "Multi-channel notification queue and delivery status (Messenger, FCM Push)."
     },
     "/audit_logs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },

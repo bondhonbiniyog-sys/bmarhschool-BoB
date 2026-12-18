@@ -51,7 +51,6 @@ interface WorkspaceShellProps {
   onTabChange: (tab: WorkspaceTab) => void;
   isOffline: boolean;
   pendingCount: number;
-  isCredentialSession?: boolean;
   onBackToPublic: () => void;
   onSignOut: () => void;
   messengerUnreadCount?: number;

@@ -122,11 +122,15 @@ export default defineConfig(({mode}) => {
       env.VITE_CLOUDINARY_UPLOAD_PRESET?.trim() || env.CLOUDINARY_UPLOAD_PRESET?.trim() || '',
   };
 
+  const envSuperAdminEmail =
+    env.SUPER_ADMIN_EMAIL?.trim() || env.VITE_SUPER_ADMIN_EMAIL?.trim() || '';
+
   return {
     define: {
       __ENV_FIREBASE_CONFIG__: JSON.stringify(envFirebase),
       __ENV_PUSH_CONFIG__: JSON.stringify(envPushConfig),
       __ENV_CLOUDINARY_PUBLIC__: JSON.stringify(envCloudinaryPublic),
+      __ENV_SUPER_ADMIN_EMAIL__: JSON.stringify(envSuperAdminEmail),
     },
     plugins: [
       react(),

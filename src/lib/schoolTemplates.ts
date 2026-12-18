@@ -1,10 +1,10 @@
 import type {
+  MessageTemplates,
   MessageTypeAdminConfig,
   MessageTypePolicyKey,
   MessengerCategory,
   SchoolNotificationPolicy,
   SchoolSettings,
-  WhatsAppTemplates,
 } from '../types/school';
 
 export const STANDARD_SCHOOL_SUBJECTS: string[] = [
@@ -42,7 +42,7 @@ export const STANDARD_SCHOOL_SUBJECTS: string[] = [
   'কর্ম ও জীবনমুখী শিক্ষা',
 ];
 
-export const DEFAULT_WHATSAPP_TEMPLATES: Required<WhatsAppTemplates> = {
+export const DEFAULT_MESSAGE_TEMPLATES: Required<MessageTemplates> = {
   studentEntryBn:
     'প্রিয় অভিভাবক, আপনার সন্তান {name} আজ {date} {time}-এ {school}-এ প্রবেশ করেছে।',
   studentExitBn:
@@ -65,14 +65,14 @@ export const DEFAULT_WHATSAPP_TEMPLATES: Required<WhatsAppTemplates> = {
     '[{subject}] {body} — {sender}',
 };
 
-export interface WhatsAppTemplateMeta {
-  key: keyof WhatsAppTemplates;
+export interface MessageTemplateMeta {
+  key: keyof MessageTemplates;
   labelBn: string;
   labelEn: string;
   placeholders: string[];
 }
 
-export const WHATSAPP_TEMPLATE_META: WhatsAppTemplateMeta[] = [
+export const MESSAGE_TEMPLATE_META: MessageTemplateMeta[] = [
   {
     key: 'studentEntryBn',
     labelBn: '১. শিক্ষার্থী গেটে প্রবেশ (QR Entry)',
@@ -143,8 +143,8 @@ export const DEFAULT_SCHOOL_CLASSES: string[] = [
   'Class 10',
 ];
 
-export function mapWhatsappKeyToCentralPolicy(
-  key: keyof WhatsAppTemplates
+export function mapTemplateKeyToCentralPolicy(
+  key: keyof MessageTemplates
 ): MessageTypePolicyKey {
   switch (key) {
     case 'studentEntryBn':
@@ -171,34 +171,23 @@ export function mapWhatsappKeyToCentralPolicy(
   }
 }
 
-export function isWhatsappTemplateEnabled(
-  key: keyof WhatsAppTemplates,
+export function isMessageTemplateEnabled(
+  key: keyof MessageTemplates,
   settings: SchoolSettings | undefined
 ): boolean {
-  if (!settings?.whatsappEnabled) return false;
-  const policyKey = mapWhatsappKeyToCentralPolicy(key);
-  const policyCfg = settings.notificationPolicy?.messageTypes?.[policyKey];
-  if (policyCfg && policyCfg.enabled === false) return false;
-  if (policyCfg && policyCfg.enabled === true) return true;
-  return !settings.whatsappTemplatesDisabled?.[key];
-}
-
-export function isAnyChannelTemplateEnabled(
-  key: keyof WhatsAppTemplates,
-  settings: SchoolSettings | undefined
-): boolean {
-  const policyKey = mapWhatsappKeyToCentralPolicy(key);
+  const policyKey = mapTemplateKeyToCentralPolicy(key);
   const policyCfg = settings?.notificationPolicy?.messageTypes?.[policyKey];
   if (policyCfg) {
     if (policyCfg.enabled === false) return false;
     if (policyCfg.enabled === true) return true;
   }
-  if (settings?.whatsappTemplatesDisabled?.[key]) {
+  if (settings?.messageTemplatesDisabled?.[key]) {
     return false;
   }
-  // Built-in Central Messenger inbox is always enabled unless explicitly turned off by Admin policy
   return true;
 }
+
+export const isAnyChannelTemplateEnabled = isMessageTemplateEnabled;
 
 export function getSchoolClassOptions(
   settings?: SchoolSettings,
@@ -273,27 +262,30 @@ export function getAllConfiguredSubjects(settings: SchoolSettings | undefined): 
   return Array.from(set);
 }
 
-export function formatWhatsappTemplate(
-  key: keyof WhatsAppTemplates,
+export function formatMessageTemplate(
+  key: keyof MessageTemplates,
   settings: SchoolSettings | undefined,
   vars: Record<string, string | undefined>
 ): string {
-  const policyKey = mapWhatsappKeyToCentralPolicy(key);
+  const policyKey = mapTemplateKeyToCentralPolicy(key);
   const policyTpl = settings?.notificationPolicy?.messageTypes?.[policyKey]?.templateBn;
-  const custom = settings?.whatsappTemplates?.[key];
+  const custom = settings?.messageTemplates?.[key];
   const raw =
     (policyTpl && policyTpl.trim()) ||
     (custom && custom.trim()) ||
-    DEFAULT_WHATSAPP_TEMPLATES[key];
-  return raw.replace(/\{([a-zA-Z0-9_]+)\}/g, (_match, token: string) => {
-    const val = vars[token];
-    return val !== undefined && val !== null ? String(val) : '';
-  }).replace(/\s{2,}/g, ' ').trim();
+    DEFAULT_MESSAGE_TEMPLATES[key];
+  return raw
+    .replace(/\{([a-zA-Z0-9_]+)\}/g, (_match, token: string) => {
+      const val = vars[token];
+      return val !== undefined && val !== null ? String(val) : '';
+    })
+    .replace(/\s{2,}/g, ' ')
+    .trim();
 }
 
 export interface CentralMessageTypeMeta {
   key: MessageTypePolicyKey;
-  legacyWhatsappKey?: keyof WhatsAppTemplates;
+  legacyTemplateKey?: keyof MessageTemplates;
   labelBn: string;
   labelEn: string;
   defaultTemplateBn: string;
@@ -306,10 +298,10 @@ export interface CentralMessageTypeMeta {
 export const CENTRAL_MESSAGE_TYPE_CATALOG: CentralMessageTypeMeta[] = [
   {
     key: 'gate_in',
-    legacyWhatsappKey: 'studentEntryBn',
+    legacyTemplateKey: 'studentEntryBn',
     labelBn: 'গেট ইন (Gate In - QR Entry)',
     labelEn: 'Gate In (QR Entry)',
-    defaultTemplateBn: DEFAULT_WHATSAPP_TEMPLATES.studentEntryBn || '',
+    defaultTemplateBn: DEFAULT_MESSAGE_TEMPLATES.studentEntryBn || '',
     defaultTemplateEn: 'Dear Guardian, your child {name} entered {school} on {date} at {time}.',
     defaultRoles: ['student', 'parent'],
     placeholders: ['{name}', '{date}', '{time}', '{school}', '{className}', '{section}', '{roll}', '{studentCode}'],
@@ -317,10 +309,10 @@ export const CENTRAL_MESSAGE_TYPE_CATALOG: CentralMessageTypeMeta[] = [
   },
   {
     key: 'gate_out',
-    legacyWhatsappKey: 'studentExitBn',
+    legacyTemplateKey: 'studentExitBn',
     labelBn: 'গেট আউট (Gate Out - QR Exit)',
     labelEn: 'Gate Out (QR Exit)',
-    defaultTemplateBn: DEFAULT_WHATSAPP_TEMPLATES.studentExitBn || '',
+    defaultTemplateBn: DEFAULT_MESSAGE_TEMPLATES.studentExitBn || '',
     defaultTemplateEn: 'Dear Guardian, your child {name} exited {school} at {time}.{evaluationSummary}',
     defaultRoles: ['student', 'parent'],
     placeholders: ['{name}', '{date}', '{time}', '{school}', '{evaluationSummary}'],
@@ -328,10 +320,10 @@ export const CENTRAL_MESSAGE_TYPE_CATALOG: CentralMessageTypeMeta[] = [
   },
   {
     key: 'staff_scan',
-    legacyWhatsappKey: 'staffScanBn',
+    legacyTemplateKey: 'staffScanBn',
     labelBn: 'শিক্ষক ও স্টাফ QR স্ক্যান',
     labelEn: 'Teacher & Staff QR Scan',
-    defaultTemplateBn: DEFAULT_WHATSAPP_TEMPLATES.staffScanBn || '',
+    defaultTemplateBn: DEFAULT_MESSAGE_TEMPLATES.staffScanBn || '',
     defaultTemplateEn: 'School Alert: {name} ({designation}) scanned {action} at {school} on {date} {time}.',
     defaultRoles: ['head_teacher', 'school_admin'],
     placeholders: ['{name}', '{designation}', '{date}', '{time}', '{school}', '{action}'],
@@ -339,10 +331,10 @@ export const CENTRAL_MESSAGE_TYPE_CATALOG: CentralMessageTypeMeta[] = [
   },
   {
     key: 'class_absence_guardian',
-    legacyWhatsappKey: 'classAbsentGuardianBn',
+    legacyTemplateKey: 'classAbsentGuardianBn',
     labelBn: 'ক্লাস অনুপস্থিতি (অভিভাবক ও শিক্ষার্থী)',
     labelEn: 'Class Absence (Guardian & Student)',
-    defaultTemplateBn: DEFAULT_WHATSAPP_TEMPLATES.classAbsentGuardianBn || '',
+    defaultTemplateBn: DEFAULT_MESSAGE_TEMPLATES.classAbsentGuardianBn || '',
     defaultTemplateEn: 'Absence Alert: {name} was absent from {subject} class on {date}.',
     defaultRoles: ['student', 'parent'],
     placeholders: ['{name}', '{date}', '{subject}', '{className}', '{section}', '{roll}', '{studentCode}', '{teacher}'],
@@ -350,10 +342,10 @@ export const CENTRAL_MESSAGE_TYPE_CATALOG: CentralMessageTypeMeta[] = [
   },
   {
     key: 'class_absence_head',
-    legacyWhatsappKey: 'classAbsentHeadBn',
+    legacyTemplateKey: 'classAbsentHeadBn',
     labelBn: 'স্কুল/ক্লাস অনুপস্থিতি এলার্ট (প্রধান শিক্ষক/অ্যাডমিন)',
     labelEn: 'School/Class Absence Alert (Head/Admin)',
-    defaultTemplateBn: DEFAULT_WHATSAPP_TEMPLATES.classAbsentHeadBn || '',
+    defaultTemplateBn: DEFAULT_MESSAGE_TEMPLATES.classAbsentHeadBn || '',
     defaultTemplateEn: '{className} {section} {studentCode} {roll} {name} is absent in {subject} class on {date}.',
     defaultRoles: ['head_teacher', 'school_admin'],
     placeholders: ['{className}', '{section}', '{studentCode}', '{roll}', '{name}', '{date}', '{subject}', '{school}'],
@@ -361,10 +353,10 @@ export const CENTRAL_MESSAGE_TYPE_CATALOG: CentralMessageTypeMeta[] = [
   },
   {
     key: 'homework_incomplete',
-    legacyWhatsappKey: 'homeworkIncompleteBn',
+    legacyTemplateKey: 'homeworkIncompleteBn',
     labelBn: 'বাড়ির কাজ অসম্পন্ন ও দৈনিক মূল্যায়ন',
     labelEn: 'Homework Incomplete & Daily Evaluation',
-    defaultTemplateBn: DEFAULT_WHATSAPP_TEMPLATES.homeworkIncompleteBn || '',
+    defaultTemplateBn: DEFAULT_MESSAGE_TEMPLATES.homeworkIncompleteBn || '',
     defaultTemplateEn: '{name} did not complete {subject} homework on {date}. Teacher: {teacher}.',
     defaultRoles: ['student', 'parent'],
     placeholders: ['{name}', '{date}', '{subject}', '{teacher}', '{className}', '{section}', '{roll}'],
@@ -372,10 +364,10 @@ export const CENTRAL_MESSAGE_TYPE_CATALOG: CentralMessageTypeMeta[] = [
   },
   {
     key: 'exam_result',
-    legacyWhatsappKey: 'examResultBn',
+    legacyTemplateKey: 'examResultBn',
     labelBn: 'পরীক্ষার ফলাফল প্রকাশ',
     labelEn: 'Examination Result Published',
-    defaultTemplateBn: DEFAULT_WHATSAPP_TEMPLATES.examResultBn || '',
+    defaultTemplateBn: DEFAULT_MESSAGE_TEMPLATES.examResultBn || '',
     defaultTemplateEn: 'Exam Result: {name} ({className}) scored {marks}/{fullMarks} (Grade: {grade}, GPA: {gpa}) in {subject} ({examName}).',
     defaultRoles: ['student', 'parent'],
     placeholders: ['{name}', '{className}', '{examName}', '{subject}', '{marks}', '{fullMarks}', '{grade}', '{gpa}', '{school}'],
@@ -383,10 +375,10 @@ export const CENTRAL_MESSAGE_TYPE_CATALOG: CentralMessageTypeMeta[] = [
   },
   {
     key: 'fee_update',
-    legacyWhatsappKey: 'feeUpdateBn',
+    legacyTemplateKey: 'feeUpdateBn',
     labelBn: 'ফি ও পেমেন্ট নিশ্চিতকরণ',
     labelEn: 'Fees & Payment Confirmation',
-    defaultTemplateBn: DEFAULT_WHATSAPP_TEMPLATES.feeUpdateBn || '',
+    defaultTemplateBn: DEFAULT_MESSAGE_TEMPLATES.feeUpdateBn || '',
     defaultTemplateEn: 'Fee Receipt ({receiptNo}): Paid {paid} BDT for {name} ({className}) - {month} {feeType}. Status: {status}.',
     defaultRoles: ['student', 'parent'],
     placeholders: ['{name}', '{className}', '{feeType}', '{month}', '{paid}', '{due}', '{status}', '{receiptNo}', '{school}'],
@@ -394,10 +386,10 @@ export const CENTRAL_MESSAGE_TYPE_CATALOG: CentralMessageTypeMeta[] = [
   },
   {
     key: 'notice_alert',
-    legacyWhatsappKey: 'noticeAlertBn',
+    legacyTemplateKey: 'noticeAlertBn',
     labelBn: 'নোটিশ প্রকাশনা এলার্ট',
     labelEn: 'Notice Publication Alert',
-    defaultTemplateBn: DEFAULT_WHATSAPP_TEMPLATES.noticeAlertBn || '',
+    defaultTemplateBn: DEFAULT_MESSAGE_TEMPLATES.noticeAlertBn || '',
     defaultTemplateEn: 'New Notice: {title}. Published on {date}.',
     defaultRoles: ['student', 'parent', 'teacher', 'staff'],
     placeholders: ['{title}', '{date}', '{category}', '{audience}', '{school}'],
@@ -425,10 +417,10 @@ export const CENTRAL_MESSAGE_TYPE_CATALOG: CentralMessageTypeMeta[] = [
   },
   {
     key: 'direct_message',
-    legacyWhatsappKey: 'directMessageBn',
+    legacyTemplateKey: 'directMessageBn',
     labelBn: 'ব্যক্তিগত ও গ্রুপ মেসেজ',
     labelEn: 'Personal & Group Messages',
-    defaultTemplateBn: DEFAULT_WHATSAPP_TEMPLATES.directMessageBn || '',
+    defaultTemplateBn: DEFAULT_MESSAGE_TEMPLATES.directMessageBn || '',
     defaultTemplateEn: '[{subject}] {body} — {sender}',
     defaultRoles: ['student', 'parent', 'teacher', 'staff', 'school_admin'],
     placeholders: ['{subject}', '{body}', '{sender}', '{recipient}', '{school}'],
@@ -442,11 +434,11 @@ export function resolveMessageTypeConfig(
 ): MessageTypeAdminConfig {
   const meta = CENTRAL_MESSAGE_TYPE_CATALOG.find((m) => m.key === key);
   const existing = settings?.notificationPolicy?.messageTypes?.[key];
-  const legacyDisabled = meta?.legacyWhatsappKey
-    ? Boolean(settings?.whatsappTemplatesDisabled?.[meta.legacyWhatsappKey])
+  const legacyDisabled = meta?.legacyTemplateKey
+    ? Boolean(settings?.messageTemplatesDisabled?.[meta.legacyTemplateKey])
     : false;
-  const legacyBn = meta?.legacyWhatsappKey
-    ? settings?.whatsappTemplates?.[meta.legacyWhatsappKey]
+  const legacyBn = meta?.legacyTemplateKey
+    ? settings?.messageTemplates?.[meta.legacyTemplateKey]
     : undefined;
 
   return {
@@ -455,7 +447,10 @@ export function resolveMessageTypeConfig(
       existing?.pushEnabled !== undefined
         ? existing.pushEnabled
         : settings?.pushEnabled !== false,
-    showPopup: existing?.showPopup !== undefined ? existing.showPopup : key === 'official_announcement' || key === 'gate_in' || key === 'gate_out',
+    showPopup:
+      existing?.showPopup !== undefined
+        ? existing.showPopup
+        : key === 'official_announcement' || key === 'gate_in' || key === 'gate_out',
     templateBn:
       (existing?.templateBn && existing.templateBn.trim()) ||
       (legacyBn && legacyBn.trim()) ||

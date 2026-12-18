@@ -47,9 +47,8 @@ export const DEFAULT_SCHOOL_SETTINGS: SchoolSettings = {
   holidayDates: [],
   cloudinaryCloudName: '',
   cloudinaryUploadPreset: '',
-  whatsappEnabled: true,
-  messengerEnabled: false,
-  pushEnabled: false,
+  messengerEnabled: true,
+  pushEnabled: true,
   messengerPageUsername: '',
   pushConfig: {
     apiKey: '',
@@ -58,7 +57,7 @@ export const DEFAULT_SCHOOL_SETTINGS: SchoolSettings = {
     messagingSenderId: '',
     appId: '',
   },
-  whatsappTemplates: {
+  messageTemplates: {
     studentEntryBn:
       'প্রিয় অভিভাবক, আপনার সন্তান {name} আজ {date} {time}-এ {school}-এ প্রবেশ করেছে।',
     studentExitBn:
@@ -76,7 +75,7 @@ export const DEFAULT_SCHOOL_SETTINGS: SchoolSettings = {
     directMessageBn:
       '[{subject}] {body} — {sender}',
   },
-  whatsappTemplatesDisabled: {},
+  messageTemplatesDisabled: {},
   classSubjects: {},
 };
 
@@ -401,7 +400,6 @@ export async function seedSampleSchoolData(actorUid: string): Promise<void> {
         guardianName: guardianNames[idx],
         guardianRelation: idx === 1 ? 'Mother' : 'Father',
         guardianPhone: guardianPhones[idx],
-        guardianWhatsapp: guardianPhones[idx],
         guardianOptIn: true,
         status: student.status,
         createdBy: actorUid,

@@ -89,7 +89,6 @@ export interface SchoolSettings {
   holidayDates?: string[];
   cloudinaryCloudName?: string;
   cloudinaryUploadPreset?: string;
-  whatsappEnabled: boolean;
   messengerEnabled?: boolean;
   pushEnabled?: boolean;
   messengerPageUsername?: string;
@@ -103,10 +102,8 @@ export interface SchoolSettings {
     messagingSenderId?: string;
     appId?: string;
   };
-  headTeacherPhone?: string;
-  staffAlertPhones?: string;
-  whatsappTemplates?: WhatsAppTemplates;
-  whatsappTemplatesDisabled?: Partial<Record<keyof WhatsAppTemplates, boolean>>;
+  messageTemplates?: MessageTemplates;
+  messageTemplatesDisabled?: Partial<Record<keyof MessageTemplates, boolean>>;
   notificationPolicy?: SchoolNotificationPolicy;
   classSubjects?: Record<string, string[]>;
   rolePermissions?: Partial<Record<UserRole, string[]>>;
@@ -115,7 +112,7 @@ export interface SchoolSettings {
   updatedAt?: unknown;
 }
 
-export interface WhatsAppTemplates {
+export interface MessageTemplates {
   studentEntryBn?: string;
   studentExitBn?: string;
   staffScanBn?: string;
@@ -205,7 +202,6 @@ export interface StudentPrivateRecord {
   guardianName: string;
   guardianRelation?: string;
   guardianPhone: string;
-  guardianWhatsapp?: string;
   guardianFacebookUrl?: string;
   guardianMessengerId?: string;
   pushTokens?: string[];
@@ -438,7 +434,7 @@ export interface NotificationQueueItem {
   recipientName: string;
   recipientPhone?: string;
   studentId?: string;
-  channel: 'WhatsApp' | 'Messenger' | 'Push' | 'Both' | 'All';
+  channel: 'Messenger' | 'Push' | 'Both' | 'All';
   templateType: 'Attendance_Entry' | 'Attendance_Exit_Evaluation' | 'Daily_Evaluation' | 'Absent' | 'Exam_Result' | 'Notice' | 'Fee_Update' | 'Direct_Message';
   messageBn: string;
   messageEn: string;
@@ -477,8 +473,6 @@ export interface SchoolMessage {
   recipientPhone?: string;
   subject: string;
   body: string;
-  sendWhatsapp: boolean;
-  whatsappStatus: 'None' | 'Pending' | 'Sent' | 'Failed';
   messengerStatus?: 'None' | 'Pending' | 'Sent' | 'Failed';
   pushStatus?: 'None' | 'Pending' | 'Sent' | 'Failed';
   read: boolean;
@@ -852,7 +846,7 @@ export interface MessageDeliveryLog {
   messageTypeKey?: string;
   messageType?: string;
   category: string;
-  channel: 'in_app' | 'web_push' | 'fcm_v1' | 'whatsapp' | 'fb_messenger' | 'in_app_push';
+  channel: 'in_app' | 'web_push' | 'fcm_v1' | 'fb_messenger' | 'in_app_push';
   recipientUid?: string;
   recipientName: string;
   studentId?: string;

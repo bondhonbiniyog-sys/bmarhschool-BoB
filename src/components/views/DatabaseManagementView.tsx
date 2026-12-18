@@ -8,8 +8,6 @@ import {
   FolderOpen,
   HardDrive,
   History,
-  KeyRound,
-  Laptop,
   Loader2,
   Lock,
   RefreshCw,
@@ -21,27 +19,20 @@ import {
 } from 'lucide-react';
 import {
   checkDirectoryPermission,
-  checkWindowsLocalAgentStatus,
-  createWindowsAgentToken,
   executeVerifiedYearMonthDelete,
   fetchDeletePreview,
   fetchDeletionHistory,
   getStoredDirectoryHandle,
   getStoredFolderMeta,
   getTodayDhakaDateStr,
-  listWindowsAgents,
   restoreFromLocalZipFile,
-  revokeWindowsAgentToken,
   runLocalYearZipBackup,
   saveStoredFolderMeta,
   scanLocalFolderBackups,
   selectOrChangeLocalBackupFolder,
   supportsLocalDirectoryPicker,
-  triggerBlobDownload,
-  triggerWindowsLocalAgentNow,
   type LocalBackupRunResult,
 } from '../../lib/localBackupEngine';
-import { buildWindowsServiceZipBlob } from '../../lib/windowsBackupAgentTemplate';
 import type {
   DeletePreviewSummary,
   DeletionHistoryRecord,
@@ -50,17 +41,14 @@ import type {
   LocalZipBackupEntry,
   SchoolSettings,
   UserAccount,
-  WindowsBackupAgentSummary,
-  WindowsLocalAgentStatus,
 } from '../../types/school';
 
-export type DatabaseManagementSection = 'backup' | 'restore' | 'delete' | 'service';
+export type DatabaseManagementSection = 'backup' | 'restore' | 'delete';
 
 interface DatabaseManagementViewProps {
   lang: Language;
   user: UserAccount;
   settings: SchoolSettings;
-  portalToken?: string | null;
   initialSection?: DatabaseManagementSection;
   onDataChanged: () => void;
   onFolderStatusChanged?: () => void;
@@ -93,7 +81,6 @@ export const DatabaseManagementView: React.FC<DatabaseManagementViewProps> = ({
   lang,
   user,
   settings,
-  portalToken,
   initialSection = 'backup',
   onDataChanged,
   onFolderStatusChanged,
@@ -143,19 +130,10 @@ export const DatabaseManagementView: React.FC<DatabaseManagementViewProps> = ({
   const [deleteConfirmCheck, setDeleteConfirmCheck] = useState(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [deletePassword, setDeletePassword] = useState('');
-  const [cleanupOrphanMedia, setCleanupOrphanMedia] = useState(true);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState('');
   const [deleteSuccess, setDeleteSuccess] = useState('');
   const [deletionHistory, setDeletionHistory] = useState<DeletionHistoryRecord[]>([]);
-
-  // Windows service state
-  const [agents, setAgents] = useState<WindowsBackupAgentSummary[]>([]);
-  const [windowsAgentStatus, setWindowsAgentStatus] = useState<WindowsLocalAgentStatus>({ running: false });
-  const [defaultWindowsPath, setDefaultWindowsPath] = useState('D:\\SchoolBackups');
-  const [agentBusy, setAgentBusy] = useState(false);
-  const [agentMsg, setAgentMsg] = useState('');
-  const [agentErr, setAgentErr] = useState('');
 
   const yearOptions = useMemo(() => {
     const cur = Number(currentYear) || 2026;
@@ -173,14 +151,12 @@ export const DatabaseManagementView: React.FC<DatabaseManagementViewProps> = ({
   }, [currentYear, settings.academicYear, localZips]);
 
   const loadFolderAndStatus = useCallback(async () => {
-    const [h, meta, agentStat] = await Promise.all([
+    const [h, meta] = await Promise.all([
       getStoredDirectoryHandle(),
       getStoredFolderMeta(),
-      checkWindowsLocalAgentStatus(),
     ]);
     setFolderHandle(h);
     setFolderMeta(meta);
-    setWindowsAgentStatus(agentStat);
     const perm = await checkDirectoryPermission(h, false);
     setFolderPerm(perm);
     if (h && perm === 'granted') {
@@ -194,21 +170,17 @@ export const DatabaseManagementView: React.FC<DatabaseManagementViewProps> = ({
     }
   }, []);
 
-  const loadHistoryAndAgents = useCallback(async () => {
+  const loadHistory = useCallback(async () => {
     if (!isAdmin) return;
-    const [hist, agList] = await Promise.all([
-      fetchDeletionHistory(portalToken),
-      listWindowsAgents(portalToken),
-    ]);
+    const hist = await fetchDeletionHistory();
     setDeletionHistory(hist);
-    setAgents(agList);
-  }, [isAdmin, portalToken]);
+  }, [isAdmin]);
 
   useEffect(() => {
     if (!isAdmin) return;
     void loadFolderAndStatus();
-    void loadHistoryAndAgents();
-  }, [isAdmin, loadFolderAndStatus, loadHistoryAndAgents]);
+    void loadHistory();
+  }, [isAdmin, loadFolderAndStatus, loadHistory]);
 
   if (!isAdmin) {
     return (
@@ -285,7 +257,6 @@ export const DatabaseManagementView: React.FC<DatabaseManagementViewProps> = ({
       const res = await runLocalYearZipBackup({
         year: backupYear,
         reason: 'manual',
-        portalToken,
         folderHandle,
         downloadIfNoFolder: true,
         onProgress: (msg, pct) => setBackupProgress({ msg, pct }),
@@ -338,7 +309,6 @@ export const DatabaseManagementView: React.FC<DatabaseManagementViewProps> = ({
       const res = await restoreFromLocalZipFile({
         file: targetFile,
         password: restorePassword,
-        portalToken,
         folderHandle,
         takeSafetyBackupFirst: restoreSafetyBackup,
         onProgress: (msg, pct) => setRestoreProgress({ msg, pct }),
@@ -374,7 +344,6 @@ export const DatabaseManagementView: React.FC<DatabaseManagementViewProps> = ({
       const res = await fetchDeletePreview({
         year: deleteYear,
         month: deleteMonth,
-        portalToken,
       });
       setDeletePreview(res);
     } catch (err) {
@@ -391,7 +360,6 @@ export const DatabaseManagementView: React.FC<DatabaseManagementViewProps> = ({
       const res = await runLocalYearZipBackup({
         year: deleteYear,
         reason: 'pre_delete',
-        portalToken,
         folderHandle,
         downloadIfNoFolder: true,
       });
@@ -412,7 +380,7 @@ export const DatabaseManagementView: React.FC<DatabaseManagementViewProps> = ({
   const handleExecuteDelete = async () => {
     setDeleteError('');
     setDeleteSuccess('');
-    const expectedText = `DELETE ${deleteYear}-${deleteMonth}`;
+    const expectedText = 'DELETE';
     if (!preDeleteBackup || !preDeleteBackup.sha256 || preDeleteBackup.sizeBytes <= 100) {
       setDeleteError(
         lang === 'bn'
@@ -421,7 +389,7 @@ export const DatabaseManagementView: React.FC<DatabaseManagementViewProps> = ({
       );
       return;
     }
-    if (!deleteConfirmCheck || deleteConfirmText.trim() !== expectedText) {
+    if (!deleteConfirmCheck || deleteConfirmText.trim().toUpperCase() !== expectedText) {
       setDeleteError(
         lang === 'bn'
           ? `নিশ্চিতকরণ বক্সে টিক দিন এবং "${expectedText}" লিখুন।`
@@ -448,8 +416,6 @@ export const DatabaseManagementView: React.FC<DatabaseManagementViewProps> = ({
           sha256: preDeleteBackup.sha256,
           sizeBytes: preDeleteBackup.sizeBytes,
         },
-        cleanupOrphanMedia,
-        portalToken,
       });
       setDeletePassword('');
       setDeleteConfirmCheck(false);
@@ -458,10 +424,10 @@ export const DatabaseManagementView: React.FC<DatabaseManagementViewProps> = ({
       setPreDeleteBackup(null);
       setDeleteSuccess(
         lang === 'bn'
-          ? `${deleteYear}-${deleteMonth} সময়ের মোট ${res.historyEntry.totalDeleted}টি রেকর্ড ও ${res.historyEntry.cloudinaryDestroyed || 0}টি অনাথ ফাইল নিরাপদে মুছে ফেলা হয়েছে।`
+          ? `${deleteYear}-${deleteMonth} সময়ের মোট ${res.historyEntry.totalDeleted}টি রেকর্ড নিরাপদে মুছে ফেলা হয়েছে।`
           : `Deleted ${res.historyEntry.totalDeleted} records for ${deleteYear}-${deleteMonth} cleanly after local backup.`
       );
-      await loadHistoryAndAgents();
+      await loadHistory();
       onDataChanged();
     } catch (err) {
       setDeleteError(err instanceof Error ? err.message : 'Deletion failed.');
@@ -470,70 +436,8 @@ export const DatabaseManagementView: React.FC<DatabaseManagementViewProps> = ({
     }
   };
 
-  const handleDownloadWindowsService = async () => {
-    setAgentErr('');
-    setAgentMsg('');
-    setAgentBusy(true);
-    try {
-      const { token, label } = await createWindowsAgentToken(
-        `Windows Service (${settings.nameEn || 'School'})`,
-        portalToken
-      );
-      const blob = await buildWindowsServiceZipBlob({
-        websiteUrl: window.location.origin,
-        agentToken: token,
-        defaultFolderPath: defaultWindowsPath.trim() || 'D:\\SchoolBackups',
-        schoolNameEn: settings.nameEn,
-      });
-      triggerBlobDownload(blob, 'school-windows-backup-service.zip');
-      setAgentMsg(
-        lang === 'bn'
-          ? `সার্ভিস প্যাকেজ ডাউনলোড হয়েছে (${label})। ZIP ফাইলটি কম্পিউটারে Extract করে "install-background-service.bat" ডাবল-ক্লিক করুন।`
-          : `Service package downloaded (${label}). Extract the ZIP and double-click "install-background-service.bat".`
-      );
-      await loadHistoryAndAgents();
-    } catch (err) {
-      setAgentErr(err instanceof Error ? err.message : 'Failed to build service package.');
-    } finally {
-      setAgentBusy(false);
-    }
-  };
-
-  const handleRevokeAgent = async (agentId: string) => {
-    await revokeWindowsAgentToken(agentId, portalToken);
-    await loadHistoryAndAgents();
-  };
-
-  const handleRunAgentNow = async () => {
-    setAgentErr('');
-    setAgentMsg('');
-    setAgentBusy(true);
-    try {
-      const ok = await triggerWindowsLocalAgentNow();
-      if (!ok) {
-        setAgentErr(
-          lang === 'bn'
-            ? 'লোকাল Windows Background Service-এর সাথে সংযোগ পাওয়া যায়নি। কম্পিউটারে সার্ভিস ইনস্টল ও চালু আছে কিনা নিশ্চিত করুন।'
-            : 'Could not reach Windows Background Service on 127.0.0.1:47890.'
-        );
-      } else {
-        setAgentMsg(
-          lang === 'bn'
-            ? 'Windows Background Service-এ তাৎক্ষণিক ব্যাকআপ সম্পন্ন হয়েছে!'
-            : 'Windows Background Service completed backup now!'
-        );
-        await loadFolderAndStatus();
-        onFolderStatusChanged?.();
-      }
-    } finally {
-      setAgentBusy(false);
-    }
-  };
-
   const todayDhaka = getTodayDhakaDateStr();
-  const todayDoneByBrowser = folderMeta?.lastDailyBackupDate === todayDhaka;
-  const todayDoneByWindows = windowsAgentStatus.running && windowsAgentStatus.lastBackupDate === todayDhaka;
-  const todayBackedUp = todayDoneByBrowser || todayDoneByWindows;
+  const todayBackedUp = folderMeta?.lastDailyBackupDate === todayDhaka;
 
   const filteredRestoreZips = localZips.filter(
     (z) => restoreYearFilter === 'all' || z.year === restoreYearFilter
@@ -585,7 +489,7 @@ export const DatabaseManagementView: React.FC<DatabaseManagementViewProps> = ({
       </div>
 
       {/* Selected Folder & Daily Backup Status Strip */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-slate-500">
@@ -619,8 +523,8 @@ export const DatabaseManagementView: React.FC<DatabaseManagementViewProps> = ({
           {!pickerSupported && (
             <p className="text-[11px] text-amber-700 dark:text-amber-400">
               {lang === 'bn'
-                ? 'সরাসরি ফোল্ডার নির্বাচনের জন্য Windows-এ Chrome/Edge ব্যবহার করুন অথবা ডাউনলোড/Windows Service ব্যবহার করুন।'
-                : 'Use Chrome/Edge on Windows for direct folder writing, or use ZIP downloads / Windows Service.'}
+                ? 'সরাসরি ফোল্ডার নির্বাচনের জন্য Windows-এ Chrome/Edge ব্যবহার করুন অথবা ZIP ডাউনলোড ব্যবহার করুন।'
+                : 'Use Chrome/Edge for direct folder writing, or use ZIP downloads.'}
             </p>
           )}
         </div>
@@ -675,43 +579,6 @@ export const DatabaseManagementView: React.FC<DatabaseManagementViewProps> = ({
             </p>
           )}
         </div>
-
-        <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-500">
-              {lang === 'bn' ? 'Windows Background Service' : 'Windows Background Service'}
-            </span>
-            <span
-              className={`text-[11px] font-bold ${
-                windowsAgentStatus.running
-                  ? 'text-emerald-700 dark:text-emerald-400'
-                  : 'text-slate-400'
-              }`}
-            >
-              {windowsAgentStatus.running
-                ? lang === 'bn'
-                  ? 'চালু আছে'
-                  : 'Running'
-                : lang === 'bn'
-                  ? 'সংযুক্ত নয়'
-                  : 'Not Detected'}
-            </span>
-          </div>
-          <p className="text-xs text-slate-600 dark:text-slate-300 truncate">
-            {windowsAgentStatus.running
-              ? `${windowsAgentStatus.backupDir || 'Local PC'} · ${windowsAgentStatus.lastBackupFile || 'Ready'}`
-              : lang === 'bn'
-                ? 'ব্রাউজার বন্ধ থাকলেও ব্যাকআপ নিতে সার্ভিস ট্যাব থেকে ইনস্টল করুন।'
-                : 'Install the lightweight Windows Service to backup even when browser is closed.'}
-          </p>
-          <button
-            type="button"
-            onClick={() => setSection('service')}
-            className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-400 hover:underline"
-          >
-            {lang === 'bn' ? 'Windows Service ম্যানেজ করুন →' : 'Configure Windows Service →'}
-          </button>
-        </div>
       </div>
 
       {/* Sub-navigation Tabs */}
@@ -735,12 +602,6 @@ export const DatabaseManagementView: React.FC<DatabaseManagementViewProps> = ({
               icon: <Trash2 className="w-4 h-4" />,
               bn: 'Delete Website Database',
               en: 'Delete Website Database',
-            },
-            {
-              id: 'service',
-              icon: <Laptop className="w-4 h-4" />,
-              bn: 'Windows Background Service',
-              en: 'Windows Background Service',
             },
           ] as const
         ).map((tab) => (
@@ -1285,18 +1146,6 @@ export const DatabaseManagementView: React.FC<DatabaseManagementViewProps> = ({
                         </p>
 
                         <div className="flex flex-col gap-2">
-                          <label className="flex items-center gap-2 font-medium">
-                            <input
-                              type="checkbox"
-                              checked={cleanupOrphanMedia}
-                              onChange={(e) => setCleanupOrphanMedia(e.target.checked)}
-                            />
-                            <span>
-                              {lang === 'bn'
-                                ? 'ডিলিট হওয়া রেকর্ডের অনাথ Cloudinary ফাইলও পরিষ্কার করুন (অন্য কোনো রেকর্ডে ব্যবহৃত না থাকলে)'
-                                : 'Also remove orphaned Cloudinary media not referenced by any surviving record'}
-                            </span>
-                          </label>
                           <label className="flex items-center gap-2 font-medium text-rose-800 dark:text-rose-300">
                             <input
                               type="checkbox"
@@ -1315,14 +1164,14 @@ export const DatabaseManagementView: React.FC<DatabaseManagementViewProps> = ({
                           <div className="space-y-1">
                             <label className="font-semibold">
                               {lang === 'bn'
-                                ? `নিশ্চিত করতে লিখুন: DELETE ${deleteYear}-${deleteMonth}`
-                                : `Type exactly: DELETE ${deleteYear}-${deleteMonth}`}
+                                ? 'নিশ্চিত করতে লিখুন: DELETE'
+                                : 'Type exactly: DELETE'}
                             </label>
                             <input
                               type="text"
                               value={deleteConfirmText}
                               onChange={(e) => setDeleteConfirmText(e.target.value)}
-                              placeholder={`DELETE ${deleteYear}-${deleteMonth}`}
+                              placeholder="DELETE"
                               className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
                             />
                           </div>
@@ -1429,164 +1278,6 @@ export const DatabaseManagementView: React.FC<DatabaseManagementViewProps> = ({
               </table>
             </div>
           </div>
-        </div>
-      )}
-
-      {/* SECTION 4: WINDOWS BACKGROUND SERVICE */}
-      {section === 'service' && (
-        <div className="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-5">
-          <div>
-            <h2 className="text-lg font-bold text-slate-950 dark:text-white flex items-center gap-2">
-              <Laptop className="w-5 h-5 text-emerald-800 dark:text-emerald-400" />
-              {lang === 'bn'
-                ? 'Windows Background Service (ব্রাউজার বন্ধ থাকলেও অটো ব্যাকআপ)'
-                : 'Windows Background Service (Auto Backup Without Open Browser)'}
-            </h2>
-            <p className="text-xs text-slate-500 mt-1">
-              {lang === 'bn'
-                ? 'কম্পিউটার চালু থাকলে ব্রাউজার বন্ধ থাকলেও প্রতিদিন স্বয়ংক্রিয়ভাবে নির্ধারিত Drive/Folder-এ সালভিত্তিক ZIP ব্যাকআপ সংরক্ষিত হবে। কোনো ক্লাউড বা পাসওয়ার্ড ডিস্কে জমা থাকে না।'
-                : 'Automatically downloads year-wise ZIP backups directly to your local Windows folder even when the browser is closed. No cloud storage or saved passwords.'}
-            </p>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
-              <p className="font-bold text-slate-900 dark:text-white">
-                {lang === 'bn' ? '১. সার্ভিস প্যাকেজ ডাউনলোড ও ইনস্টল' : '1. Download & Install Service'}
-              </p>
-              <div className="space-y-1.5">
-                <label className="font-semibold text-slate-600 dark:text-slate-300">
-                  {lang === 'bn'
-                    ? 'ডিফল্ট Windows ব্যাকআপ ফোল্ডার পথ (ইনস্টলার থেকেই ব্রাউজ করে বদলানো যাবে)'
-                    : 'Default Windows Folder Path (can also be picked visually in installer)'}
-                </label>
-                <input
-                  type="text"
-                  value={defaultWindowsPath}
-                  onChange={(e) => setDefaultWindowsPath(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
-                />
-              </div>
-              <button
-                type="button"
-                disabled={agentBusy}
-                onClick={() => void handleDownloadWindowsService()}
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-900 hover:bg-emerald-800 text-white font-semibold disabled:opacity-50"
-              >
-                {agentBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-                {lang === 'bn'
-                  ? 'Windows Background Service ডাউনলোড (.zip)'
-                  : 'Download Windows Service Package (.zip)'}
-              </button>
-              <ol className="list-decimal list-inside space-y-1 text-slate-600 dark:text-slate-400 pt-1">
-                <li>
-                  {lang === 'bn'
-                    ? 'ডাউনলোডকৃত ZIP কম্পিউটারের একটি স্থায়ী ফোল্ডারে (যেমন C:\\SchoolBackupAgent) Extract করুন।'
-                    : 'Extract the ZIP into a permanent folder (e.g. C:\\SchoolBackupAgent).'}
-                </li>
-                <li>
-                  {lang === 'bn'
-                    ? '"install-background-service.bat" ফাইলে ডাবল-ক্লিক করুন এবং আপনার পছন্দের Drive/Folder নির্বাচন করুন।'
-                    : 'Double-click "install-background-service.bat" and choose any Drive/Folder in the Windows picker.'}
-                </li>
-                <li>
-                  {lang === 'bn'
-                    ? 'প্রয়োজনে ফোল্ডার বদলাতে "configure-folder.bat" ব্যবহার করুন।'
-                    : 'Use "configure-folder.bat" anytime to change the destination folder.'}
-                </li>
-              </ol>
-            </div>
-
-            <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
-              <div className="flex items-center justify-between">
-                <p className="font-bold text-slate-900 dark:text-white">
-                  {lang === 'bn' ? '২. লোকাল সার্ভিস স্ট্যাটাস ও টোকেন' : '2. Live Service Status & Tokens'}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => void loadFolderAndStatus()}
-                  className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-400 hover:underline"
-                >
-                  {lang === 'bn' ? 'স্ট্যাটাস চেক' : 'Check Status'}
-                </button>
-              </div>
-
-              <div className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-1">
-                <p>
-                  Status:{' '}
-                  <strong className={windowsAgentStatus.running ? 'text-emerald-700' : 'text-slate-500'}>
-                    {windowsAgentStatus.running ? 'Active (127.0.0.1:47890)' : 'Not Running / Not Installed'}
-                  </strong>
-                </p>
-                {windowsAgentStatus.backupDir && (
-                  <p className="font-mono text-[11px]">Folder: {windowsAgentStatus.backupDir}</p>
-                )}
-                {windowsAgentStatus.lastBackupFile && (
-                  <p className="font-mono text-[11px]">Latest: {windowsAgentStatus.lastBackupFile}</p>
-                )}
-              </div>
-
-              {windowsAgentStatus.running && (
-                <button
-                  type="button"
-                  disabled={agentBusy}
-                  onClick={() => void handleRunAgentNow()}
-                  className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-slate-900 dark:bg-emerald-800 text-white font-semibold"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  {lang === 'bn' ? 'এখনই ব্যাকগ্রাউন্ড ব্যাকআপ চালান' : 'Trigger Background Backup Now'}
-                </button>
-              )}
-
-              <div className="space-y-2 pt-1">
-                <p className="font-semibold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
-                  <KeyRound className="w-3.5 h-3.5" />
-                  {lang === 'bn' ? 'সক্রিয় সার্ভিস টোকেন' : 'Active Service Tokens'}
-                </p>
-                {agents.length === 0 ? (
-                  <p className="text-slate-500">
-                    {lang === 'bn' ? 'কোনো সার্ভিস টোকেন তৈরি হয়নি।' : 'No active service tokens yet.'}
-                  </p>
-                ) : (
-                  <div className="space-y-1.5">
-                    {agents.map((ag) => (
-                      <div
-                        key={ag.id}
-                        className="flex items-center justify-between gap-2 p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
-                      >
-                        <div className="min-w-0">
-                          <p className="font-semibold truncate">{ag.label}</p>
-                          <p className="text-[10px] text-slate-500">
-                            {ag.lastUsedAt
-                              ? `Last used: ${new Date(ag.lastUsedAt).toLocaleString()}`
-                              : `Created: ${new Date(ag.createdAt).toLocaleDateString()}`}
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => void handleRevokeAgent(ag.id)}
-                          className="text-rose-600 font-semibold shrink-0 hover:underline"
-                        >
-                          {lang === 'bn' ? 'বাতিল' : 'Revoke'}
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {agentErr && (
-            <div className="p-3.5 rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/30 text-xs text-rose-800 dark:text-rose-200">
-              {agentErr}
-            </div>
-          )}
-          {agentMsg && (
-            <div className="p-3.5 rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 text-xs text-emerald-900 dark:text-emerald-200 font-medium">
-              {agentMsg}
-            </div>
-          )}
         </div>
       )}
     </div>

@@ -1,3 +1,4 @@
+import { isJsonResponse } from './apiClient';
 import { auth } from './firebase';
 import { enqueueOfflineUpload, type PendingUploadItem } from './offlineSync';
 
@@ -25,6 +26,42 @@ export const TARGET_MAX_IMAGE_BYTES = 30 * 1024; // 30 KB
 const ALLOWED_TYPES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
 const ALLOWED_EXT_RE = /\.(jpe?g|png|webp)$/i;
 const MAX_RAW_BYTES = 10 * 1024 * 1024; // 10 MB
+const CLOUDINARY_LOCAL_KEY = 'bmar_cloudinary_config_v1';
+
+export interface ClientCloudinaryConfig {
+  cloudName: string;
+  uploadPreset: string;
+}
+
+export function getClientCloudinaryConfig(): ClientCloudinaryConfig | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(CLOUDINARY_LOCAL_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ClientCloudinaryConfig>;
+    const cloudName = String(parsed.cloudName || '').trim();
+    const uploadPreset = String(parsed.uploadPreset || '').trim();
+    if (!cloudName && !uploadPreset) return null;
+    return { cloudName, uploadPreset };
+  } catch {
+    return null;
+  }
+}
+
+export function saveClientCloudinaryConfig(cfg: Partial<ClientCloudinaryConfig>): ClientCloudinaryConfig {
+  const normalized: ClientCloudinaryConfig = {
+    cloudName: String(cfg.cloudName || '').trim(),
+    uploadPreset: String(cfg.uploadPreset || '').trim(),
+  };
+  if (typeof window !== 'undefined') {
+    if (!normalized.cloudName && !normalized.uploadPreset) {
+      window.localStorage.removeItem(CLOUDINARY_LOCAL_KEY);
+    } else {
+      window.localStorage.setItem(CLOUDINARY_LOCAL_KEY, JSON.stringify(normalized));
+    }
+  }
+  return normalized;
+}
 
 function getBuildEnvCloudinary(): { cloudName?: string; uploadPreset?: string } | null {
   try {
@@ -35,6 +72,70 @@ function getBuildEnvCloudinary(): { cloudName?: string; uploadPreset?: string } 
   } catch {
     return null;
   }
+}
+
+export function resolveEffectiveCloudinaryConfig(options?: {
+  cloudName?: string;
+  uploadPreset?: string;
+}): ClientCloudinaryConfig {
+  const localCfg = getClientCloudinaryConfig();
+  const buildEnvCloud = getBuildEnvCloudinary();
+  return {
+    cloudName:
+      options?.cloudName?.trim() ||
+      localCfg?.cloudName?.trim() ||
+      import.meta.env.VITE_CLOUDINARY_CLOUD_NAME?.trim() ||
+      buildEnvCloud?.cloudName?.trim() ||
+      '',
+    uploadPreset:
+      options?.uploadPreset?.trim() ||
+      localCfg?.uploadPreset?.trim() ||
+      import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET?.trim() ||
+      buildEnvCloud?.uploadPreset?.trim() ||
+      '',
+  };
+}
+
+export async function testClientCloudinaryUploadConfig(cfg: {
+  cloudName: string;
+  uploadPreset: string;
+}): Promise<{ ok: boolean; message: string }> {
+  const cloudName = cfg.cloudName.trim();
+  const uploadPreset = cfg.uploadPreset.trim();
+  if (!cloudName || !uploadPreset) {
+    return {
+      ok: false,
+      message: 'Cloud Name এবং Unsigned Upload Preset দিন।',
+    };
+  }
+  // Perform a lightweight 1x1 transparent PNG upload check or verify Cloudinary preset endpoint
+  const tinyPngBase64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const binary = window.atob(tinyPngBase64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  const blob = new Blob([bytes], { type: 'image/png' });
+
+  const fd = new FormData();
+  fd.append('file', blob, 'probe.png');
+  fd.append('upload_preset', uploadPreset);
+  fd.append('folder', 'school/branding');
+
+  const resp = await fetch(
+    `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/image/upload`,
+    { method: 'POST', body: fd }
+  );
+  if (!resp.ok) {
+    const errJson = (await resp.json().catch(() => ({}))) as { error?: { message?: string } };
+    return {
+      ok: false,
+      message: errJson.error?.message || `Cloudinary rejected preset (${resp.status})`,
+    };
+  }
+  return {
+    ok: true,
+    message: `Connected cleanly to Cloudinary (${cloudName})`,
+  };
 }
 
 export function validateImageFile(file: File): string | null {
@@ -130,7 +231,6 @@ async function renderScaledBlob(
     );
   });
 
-  // Some older engines silently fall back to PNG if WebP encoding isn't supported
   if (mimeType === 'image/webp' && blob.type !== 'image/webp') {
     return renderScaledBlob(source, width, height, 'image/jpeg', quality);
   }
@@ -157,7 +257,6 @@ export async function compressImage(
     const origMaxDim = Math.max(source.width, source.height);
     const startDim = Math.max(1, Math.min(maxDimension, origMaxDim));
 
-    // Preserve already-optimized images under 30 KB without extra re-encoding artifacts
     const srcMime = (file.type || '').toLowerCase();
     if (
       file.size > 0 &&
@@ -224,7 +323,6 @@ export async function compressImage(
       return { blob, width: w, height: h };
     };
 
-    // Stage 1: Preserve highest resolution possible while binary-searching quality for <= targetMaxBytes
     for (const dim of dimensionSteps) {
       const highTry = await encodeAt(dim, maxQ);
       if (highTry.blob.size <= targetMaxBytes) {
@@ -267,7 +365,6 @@ export async function compressImage(
       }
     }
 
-    // Stage 2: Safety fallback for very dense images — step down quality and small dimensions to hit <= 30 KB
     const fallbackDims = Array.from(
       new Set([150, 112, 84].filter((d) => d <= startDim))
     );
@@ -299,6 +396,65 @@ export async function compressImage(
   } finally {
     source.close();
   }
+}
+
+async function resolveOptionalServerCloudinary(folder: CloudinaryFolder): Promise<{
+  signedPayload: {
+    signed: boolean;
+    cloudName?: string;
+    apiKey?: string;
+    timestamp?: number;
+    folder?: string;
+    signature?: string;
+  };
+  serverPublicCloudName: string;
+  serverPublicUploadPreset: string;
+}> {
+  let signedPayload: {
+    signed: boolean;
+    cloudName?: string;
+    apiKey?: string;
+    timestamp?: number;
+    folder?: string;
+    signature?: string;
+  } = { signed: false };
+  let serverPublicCloudName = '';
+  let serverPublicUploadPreset = '';
+
+  const idToken = await auth?.currentUser?.getIdToken().catch(() => null);
+  if (idToken) {
+    try {
+      const signResp = await fetch('/api/cloudinary/sign', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ folder }),
+      });
+      if (signResp.ok && isJsonResponse(signResp)) {
+        signedPayload = await signResp.json();
+      }
+    } catch {
+      // Static host or unsigned mode
+    }
+  }
+
+  try {
+    const healthResp = await fetch('/api/health');
+    if (healthResp.ok && isJsonResponse(healthResp)) {
+      const healthData = (await healthResp.json()) as {
+        publicCloudName?: string;
+        publicUploadPreset?: string;
+      };
+      serverPublicCloudName = healthData.publicCloudName || '';
+      serverPublicUploadPreset = healthData.publicUploadPreset || '';
+    }
+  } catch {
+    // Static host: ignore
+  }
+
+  return { signedPayload, serverPublicCloudName, serverPublicUploadPreset };
 }
 
 export async function uploadToCloudinary(options: {
@@ -355,65 +511,26 @@ export async function uploadToCloudinary(options: {
     };
   }
 
-  // Check if server-side signed upload is configured
-  let signedPayload: {
-    signed: boolean;
-    cloudName?: string;
-    apiKey?: string;
-    timestamp?: number;
-    folder?: string;
-    signature?: string;
-  } = { signed: false };
+  const resolvedClient = resolveEffectiveCloudinaryConfig({
+    cloudName: options.cloudName,
+    uploadPreset: options.uploadPreset,
+  });
 
-  const idToken = await auth?.currentUser?.getIdToken().catch(() => null);
-  if (idToken) {
-    try {
-      const signResp = await fetch('/api/cloudinary/sign', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({ folder: options.folder }),
-      });
-      if (signResp.ok) {
-        signedPayload = await signResp.json();
-      }
-    } catch {
-      // Fallback to unsigned preset below
-    }
-  }
-
-  let serverPublicCloudName = '';
-  let serverPublicUploadPreset = '';
-  try {
-    const healthResp = await fetch('/api/health');
-    if (healthResp.ok) {
-      const healthData = (await healthResp.json()) as {
-        publicCloudName?: string;
-        publicUploadPreset?: string;
-      };
-      serverPublicCloudName = healthData.publicCloudName || '';
-      serverPublicUploadPreset = healthData.publicUploadPreset || '';
-    }
-  } catch {
-    // ignore
-  }
-
-  const buildEnvCloud = getBuildEnvCloudinary();
+  const { signedPayload, serverPublicCloudName, serverPublicUploadPreset } =
+    resolvedClient.cloudName && resolvedClient.uploadPreset
+      ? {
+          signedPayload: { signed: false },
+          serverPublicCloudName: '',
+          serverPublicUploadPreset: '',
+        }
+      : await resolveOptionalServerCloudinary(options.folder);
 
   const effectiveCloudName =
     (signedPayload.signed ? signedPayload.cloudName : undefined) ||
-    options.cloudName?.trim() ||
-    serverPublicCloudName ||
-    import.meta.env.VITE_CLOUDINARY_CLOUD_NAME?.trim() ||
-    buildEnvCloud?.cloudName?.trim();
+    resolvedClient.cloudName ||
+    serverPublicCloudName;
 
-  const effectivePreset =
-    options.uploadPreset?.trim() ||
-    serverPublicUploadPreset ||
-    import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET?.trim() ||
-    buildEnvCloud?.uploadPreset?.trim();
+  const effectivePreset = resolvedClient.uploadPreset || serverPublicUploadPreset;
 
   if (!effectiveCloudName || (!signedPayload.signed && !effectivePreset)) {
     throw new Error('CLOUDINARY_NOT_CONFIGURED');
@@ -422,7 +539,12 @@ export async function uploadToCloudinary(options: {
   const formData = new FormData();
   formData.append('file', compressed.blob, uploadFileName);
 
-  if (signedPayload.signed && signedPayload.signature && signedPayload.apiKey && signedPayload.timestamp) {
+  if (
+    signedPayload.signed &&
+    signedPayload.signature &&
+    signedPayload.apiKey &&
+    signedPayload.timestamp
+  ) {
     formData.append('api_key', signedPayload.apiKey);
     formData.append('timestamp', String(signedPayload.timestamp));
     formData.append('folder', signedPayload.folder || options.folder);
@@ -524,64 +646,26 @@ export async function uploadPdfToCloudinary(options: {
     };
   }
 
-  let signedPayload: {
-    signed: boolean;
-    cloudName?: string;
-    apiKey?: string;
-    timestamp?: number;
-    folder?: string;
-    signature?: string;
-  } = { signed: false };
+  const resolvedClient = resolveEffectiveCloudinaryConfig({
+    cloudName: options.cloudName,
+    uploadPreset: options.uploadPreset,
+  });
 
-  const idToken = await auth?.currentUser?.getIdToken().catch(() => null);
-  if (idToken) {
-    try {
-      const signResp = await fetch('/api/cloudinary/sign', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({ folder }),
-      });
-      if (signResp.ok) {
-        signedPayload = await signResp.json();
-      }
-    } catch {
-      // ignore and try unsigned preset
-    }
-  }
-
-  let serverPublicCloudName = '';
-  let serverPublicUploadPreset = '';
-  try {
-    const healthResp = await fetch('/api/health');
-    if (healthResp.ok) {
-      const healthData = (await healthResp.json()) as {
-        publicCloudName?: string;
-        publicUploadPreset?: string;
-      };
-      serverPublicCloudName = healthData.publicCloudName || '';
-      serverPublicUploadPreset = healthData.publicUploadPreset || '';
-    }
-  } catch {
-    // ignore
-  }
-
-  const buildEnvCloud = getBuildEnvCloudinary();
+  const { signedPayload, serverPublicCloudName, serverPublicUploadPreset } =
+    resolvedClient.cloudName && resolvedClient.uploadPreset
+      ? {
+          signedPayload: { signed: false },
+          serverPublicCloudName: '',
+          serverPublicUploadPreset: '',
+        }
+      : await resolveOptionalServerCloudinary(folder);
 
   const effectiveCloudName =
     (signedPayload.signed ? signedPayload.cloudName : undefined) ||
-    options.cloudName?.trim() ||
-    serverPublicCloudName ||
-    import.meta.env.VITE_CLOUDINARY_CLOUD_NAME?.trim() ||
-    buildEnvCloud?.cloudName?.trim();
+    resolvedClient.cloudName ||
+    serverPublicCloudName;
 
-  const effectivePreset =
-    options.uploadPreset?.trim() ||
-    serverPublicUploadPreset ||
-    import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET?.trim() ||
-    buildEnvCloud?.uploadPreset?.trim();
+  const effectivePreset = resolvedClient.uploadPreset || serverPublicUploadPreset;
 
   if (!effectiveCloudName || (!signedPayload.signed && !effectivePreset)) {
     throw new Error('CLOUDINARY_NOT_CONFIGURED');
@@ -590,7 +674,12 @@ export async function uploadPdfToCloudinary(options: {
   const formData = new FormData();
   formData.append('file', file, file.name);
 
-  if (signedPayload.signed && signedPayload.signature && signedPayload.apiKey && signedPayload.timestamp) {
+  if (
+    signedPayload.signed &&
+    signedPayload.signature &&
+    signedPayload.apiKey &&
+    signedPayload.timestamp
+  ) {
     formData.append('api_key', signedPayload.apiKey);
     formData.append('timestamp', String(signedPayload.timestamp));
     formData.append('folder', signedPayload.folder || folder);

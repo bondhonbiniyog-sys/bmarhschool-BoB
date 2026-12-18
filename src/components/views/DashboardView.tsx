@@ -24,7 +24,6 @@ import { getCategoryLabel, hasPermission } from '../../lib/permissions';
 import type { PendingOperation } from '../../lib/offlineSync';
 import {
   checkDirectoryPermission,
-  checkWindowsLocalAgentStatus,
   getStoredDirectoryHandle,
   getStoredFolderMeta,
   getTodayDhakaDateStr,
@@ -46,7 +45,6 @@ import type {
   StudentPrivateRecord,
   TeacherPrivateRecord,
   UserAccount,
-  WindowsLocalAgentStatus,
 } from '../../types/school';
 import type { DatabaseManagementSection } from './DatabaseManagementView';
 
@@ -67,7 +65,6 @@ interface DashboardViewProps {
   isOffline: boolean;
   syncing: boolean;
   seeding: boolean;
-  portalToken?: string | null;
   onSyncNow: () => void;
   onSeedDemo: () => void;
   onNavigate: (tab: string) => void;
@@ -91,7 +88,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   isOffline,
   syncing,
   seeding,
-  portalToken,
   onSyncNow,
   onSeedDemo,
   onNavigate,
@@ -122,7 +118,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [backupFolderMeta, setBackupFolderMeta] = useState<LocalBackupFolderMeta | null>(null);
   const [hasBackupFolder, setHasBackupFolder] = useState(false);
   const [folderPerm, setFolderPerm] = useState<'granted' | 'prompt' | 'denied' | 'missing'>('missing');
-  const [winAgent, setWinAgent] = useState<WindowsLocalAgentStatus>({ running: false });
   const [autoBackingUp, setAutoBackingUp] = useState(false);
   const [dailyNoticeMsg, setDailyNoticeMsg] = useState('');
   const [dailyErrMsg, setDailyErrMsg] = useState('');
@@ -131,21 +126,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const refreshLocalBackupStatus = useCallback(async () => {
     if (!isAdmin) return;
-    const [h, meta, agentStat] = await Promise.all([
+    const [h, meta] = await Promise.all([
       getStoredDirectoryHandle(),
       getStoredFolderMeta(),
-      checkWindowsLocalAgentStatus(),
     ]);
     const perm = await checkDirectoryPermission(h, false);
     setHasBackupFolder(Boolean(h));
     setBackupFolderMeta(meta);
     setFolderPerm(perm);
-    setWinAgent(agentStat);
 
     const todayDhaka = getTodayDhakaDateStr();
-    const alreadyDoneToday =
-      meta?.lastDailyBackupDate === todayDhaka ||
-      (agentStat.running && agentStat.lastBackupDate === todayDhaka);
+    const alreadyDoneToday = meta?.lastDailyBackupDate === todayDhaka;
 
     if (
       !alreadyDoneToday &&
@@ -162,7 +153,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         const res = await runLocalYearZipBackup({
           year: todayDhaka.slice(0, 4),
           reason: 'auto_daily',
-          portalToken,
           folderHandle: h,
           downloadIfNoFolder: false,
         });
@@ -178,7 +168,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         setAutoBackingUp(false);
       }
     }
-  }, [isAdmin, isOffline, portalToken, lang]);
+  }, [isAdmin, isOffline, lang]);
 
   useEffect(() => {
     void refreshLocalBackupStatus();
@@ -203,7 +193,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       const res = await runLocalYearZipBackup({
         year: settings.academicYear || todayDhaka.slice(0, 4),
         reason: 'auto_daily',
-        portalToken,
         folderHandle: h,
         downloadIfNoFolder: true,
       });
@@ -222,9 +211,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   };
 
   const todayDhaka = getTodayDhakaDateStr();
-  const isTodayBackedUp =
-    backupFolderMeta?.lastDailyBackupDate === todayDhaka ||
-    (winAgent.running && winAgent.lastBackupDate === todayDhaka);
+  const isTodayBackedUp = backupFolderMeta?.lastDailyBackupDate === todayDhaka;
 
   return (
     <div className="space-y-8">
@@ -304,24 +291,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   {hasBackupFolder ? 'Change Backup Folder' : 'Select Backup Folder'}
                 </button>
               )}
-              <button
-                type="button"
-                onClick={() => onOpenDatabaseSection?.('service')}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
-              >
-                <span
-                  className={`w-2 h-2 rounded-full ${
-                    winAgent.running ? 'bg-emerald-500' : 'bg-slate-400'
-                  }`}
-                />
-                {winAgent.running
-                  ? lang === 'bn'
-                    ? 'Windows Service চালু'
-                    : 'Windows Service Active'
-                  : lang === 'bn'
-                    ? 'Windows Background Service'
-                    : 'Windows Background Service'}
-              </button>
             </div>
           </div>
 

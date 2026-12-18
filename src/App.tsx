@@ -24,15 +24,24 @@ import {
   type Query,
 } from 'firebase/firestore';
 import { Bell, MessageCircle, ExternalLink, X } from 'lucide-react';
+import { isJsonResponse } from './lib/apiClient';
 import {
   buildMessengerConnectUrl,
   cleanMessengerPageUsername,
-  getActiveBearerToken,
   registerPushForActiveUser,
+  subscribeForegroundFcmMessages,
   unregisterPushTokenOnLogout,
 } from './lib/notifications';
+import {
+  buildMessengerDirectory,
+  loadCentralMessengerBootstrap,
+  markMessengerReadInFirestore,
+  recordGateScanAlertInFirestore,
+  sendCentralMessageInFirestore,
+} from './lib/firestoreMessenger';
 import { playMessengerSound, shouldPlaySoundForEvent, unlockMessengerAudio } from './lib/messengerSound';
 import {
+  activeFirebaseSource,
   auth,
   db,
   googleProvider,
@@ -42,6 +51,7 @@ import {
   OperationType,
 } from './lib/firebase';
 import {
+  resolveEffectiveCloudinaryConfig,
   uploadPdfToCloudinary,
   uploadToCloudinary,
   type CloudinaryFolder,
@@ -164,6 +174,28 @@ function replaceOfflineQueuedUrls<T>(value: T, urlMap: Map<string, string>): T {
   return value;
 }
 
+function parseConfiguredSuperAdminEmails(): string[] {
+  const metaEnv = import.meta.env as Record<string, string | undefined>;
+  const raw =
+    (typeof __ENV_SUPER_ADMIN_EMAIL__ !== 'undefined' ? __ENV_SUPER_ADMIN_EMAIL__ : '') ||
+    metaEnv.VITE_SUPER_ADMIN_EMAIL ||
+    '';
+  return raw
+    .split(/[,\s;]+/)
+    .map((item) => item.trim().toLowerCase())
+    .filter((item) => item.includes('@'));
+}
+
+function isEmailPrimarySuperAdmin(email?: string | null): boolean {
+  const clean = (email || '').trim().toLowerCase();
+  if (!clean) return false;
+  return parseConfiguredSuperAdminEmails().includes(clean);
+}
+
+function hasConfiguredSuperAdminEmail(): boolean {
+  return parseConfiguredSuperAdminEmails().length > 0;
+}
+
 function SchoolAppContent() {
   const [lang, setLang] = useState<Language>('bn');
   const [darkMode, setDarkMode] = useState(false);
@@ -176,23 +208,6 @@ function SchoolAppContent() {
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [userAccount, setUserAccount] = useState<UserAccount | null>(null);
-  const PORTAL_SESSION_STORAGE_KEY = 'bmar_portal_session_v1';
-  const [portalSession, setPortalSession] = useState<{
-    token: string;
-    user: UserAccount;
-  } | null>(() => {
-    try {
-      const raw = window.localStorage.getItem('bmar_portal_session_v1');
-      if (!raw) return null;
-      const parsed = JSON.parse(raw) as { token?: string; user?: UserAccount };
-      if (parsed?.token && parsed?.user?.uid) {
-        return { token: parsed.token, user: parsed.user };
-      }
-    } catch {
-      // Ignore storage error
-    }
-    return null;
-  });
 
   const [settings, setSettings] = useState<SchoolSettings>(DEFAULT_SCHOOL_SETTINGS);
   const [banners, setBanners] = useState<HomeBanner[]>(
@@ -208,7 +223,6 @@ function SchoolAppContent() {
     isFirebaseConfigured ? [] : DEFAULT_DEMO_TEACHERS_PUBLIC
   );
   const [firestoreSummary, setFirestoreSummary] = useState<SchoolSummary | null>(null);
-  const [portalSummary, setPortalSummary] = useState<SchoolSummary | null>(null);
 
   // Authenticated collections
   const [students, setStudents] = useState<StudentPrivateRecord[]>([]);
@@ -247,32 +261,50 @@ function SchoolAppContent() {
     cloudinarySignedReady: boolean;
     cloudinaryUnsignedReady?: boolean;
     cloudinaryStatus?: 'connected' | 'not_configured' | 'configuration_error';
-    whatsappReady: boolean;
     messengerReady?: boolean;
     pushReady?: boolean;
     vapidPublicKey?: string;
     firebasePushConfig?: SchoolSettings['pushConfig'];
     firebaseConfigured?: boolean;
     firebaseSource?: 'ui_override' | 'env' | 'setup_required';
-    kvBound?: boolean;
     superAdminConfigured?: boolean;
     envSources?: {
       firebase?: boolean;
       cloudinary?: boolean;
       push?: boolean;
-      whatsapp?: boolean;
       messenger?: boolean;
     };
-  }>({
-    cloudinarySignedReady: false,
-    cloudinaryUnsignedReady: false,
-    cloudinaryStatus: 'not_configured',
-    whatsappReady: false,
-    messengerReady: false,
-    pushReady: false,
-    vapidPublicKey: '',
-    firebaseConfigured: isFirebaseConfigured,
-    superAdminConfigured: true,
+  }>(() => {
+    const cloudCfg = resolveEffectiveCloudinaryConfig();
+    const envPush = typeof __ENV_PUSH_CONFIG__ !== 'undefined' ? __ENV_PUSH_CONFIG__ : null;
+    const envPushVapid = envPush?.vapidKey?.trim() || '';
+    const hasCloudUnsigned = Boolean(cloudCfg.cloudName && cloudCfg.uploadPreset);
+    return {
+      cloudinarySignedReady: false,
+      cloudinaryUnsignedReady: hasCloudUnsigned,
+      cloudinaryStatus: hasCloudUnsigned ? 'connected' : 'not_configured',
+      messengerReady: false,
+      pushReady: Boolean(envPushVapid || isFirebaseConfigured),
+      vapidPublicKey: envPushVapid,
+      firebasePushConfig: envPush
+        ? {
+            apiKey: envPush.apiKey || '',
+            projectId: envPush.projectId || '',
+            messagingSenderId: envPush.messagingSenderId || '',
+            appId: envPush.appId || '',
+            vapidKey: envPushVapid,
+          }
+        : undefined,
+      firebaseConfigured: isFirebaseConfigured,
+      firebaseSource: activeFirebaseSource,
+      superAdminConfigured: hasConfiguredSuperAdminEmail(),
+      envSources: {
+        firebase: isFirebaseConfigured,
+        cloudinary: hasCloudUnsigned,
+        push: Boolean(envPushVapid),
+        messenger: false,
+      },
+    };
   });
   const [showPushPrompt, setShowPushPrompt] = useState(false);
   const [pushPromptBusy, setPushPromptBusy] = useState(false);
@@ -291,8 +323,7 @@ function SchoolAppContent() {
   const messengerChannelRef = useRef<BroadcastChannel | null>(null);
 
   const t = useT(lang);
-  const activeUser = portalSession?.user || userAccount;
-  const isCredentialSession = Boolean(portalSession);
+  const activeUser = userAccount;
   const activeUserRef = useRef(activeUser);
   activeUserRef.current = activeUser;
 
@@ -302,11 +333,18 @@ function SchoolAppContent() {
   hasUserRef.current = Boolean(activeUser);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
-  const serverPrimarySuperAdminRef = useRef(false);
-  const superAdminConfiguredRef = useRef(true);
+  const primarySuperAdminRef = useRef(false);
+  const superAdminConfiguredRef = useRef(hasConfiguredSuperAdminEmail());
+  const directoryInputsRef = useRef({ usersList, students, teachers, settings });
+  directoryInputsRef.current = { usersList, students, teachers, settings };
 
   useEffect(() => {
     document.title = 'School Management System';
+    try {
+      window.localStorage.removeItem('bmar_portal_session_v1');
+    } catch {
+      // ignore
+    }
   }, []);
 
   // Mobile & browser Back button navigation support
@@ -431,34 +469,28 @@ function SchoolAppContent() {
     })();
 
     fetch('/api/health')
-      .then((r) => (r.ok ? r.json() : null))
+      .then((r) => (r.ok && isJsonResponse(r) ? r.json() : null))
       .then((data) => {
         if (data) {
-          setServerCapabilities({
-            cloudinarySignedReady: Boolean(data.cloudinarySignedReady),
-            cloudinaryUnsignedReady: Boolean(data.cloudinaryUnsignedReady),
-            cloudinaryStatus: data.cloudinaryStatus || 'not_configured',
-            whatsappReady: Boolean(data.whatsappReady),
-            messengerReady: Boolean(data.messengerReady),
-            pushReady: Boolean(data.pushReady),
-            vapidPublicKey: typeof data.vapidPublicKey === 'string' ? data.vapidPublicKey : '',
-            firebasePushConfig: data.firebasePushConfig || undefined,
+          const hasHealthCloud = Boolean(data.cloudinaryConfigured);
+          setServerCapabilities((prev) => ({
+            ...prev,
+            cloudinaryUnsignedReady: prev.cloudinaryUnsignedReady || hasHealthCloud,
+            cloudinaryStatus:
+              prev.cloudinaryUnsignedReady || hasHealthCloud ? 'connected' : 'not_configured',
             firebaseConfigured:
               typeof data.firebaseConfigured === 'boolean'
-                ? data.firebaseConfigured
-                : isFirebaseConfigured,
-            firebaseSource: data.firebaseSource || undefined,
-            kvBound: Boolean(data.kvBound),
+                ? data.firebaseConfigured || isFirebaseConfigured
+                : prev.firebaseConfigured,
             superAdminConfigured:
-              typeof data.superAdminConfigured === 'boolean'
-                ? data.superAdminConfigured
-                : true,
-            envSources: data.envSources || undefined,
-          });
+              typeof data.superAdminEmailConfigured === 'boolean'
+                ? data.superAdminEmailConfigured || hasConfiguredSuperAdminEmail()
+                : prev.superAdminConfigured,
+          }));
         }
       })
       .catch(() => {
-        // offline
+        // Static host or offline
       });
 
     return () => {
@@ -473,13 +505,6 @@ function SchoolAppContent() {
     setPendingUploads(uploads.filter((u) => u.status !== 'Synced'));
   }, []);
 
-  const getCentralAuthHeaders = useCallback(async (): Promise<Record<string, string>> => {
-    const bearer = await getActiveBearerToken(portalSession?.token || null);
-    return bearer ? { Authorization: `Bearer ${bearer}` } : {};
-  }, [portalSession?.token]);
-  const getCentralAuthHeadersRef = useRef(getCentralAuthHeaders);
-  getCentralAuthHeadersRef.current = getCentralAuthHeaders;
-
   const fetchCentralBootstrap = useCallback(async (silent = false) => {
     const currentActiveUser = activeUserRef.current;
     if (!currentActiveUser) {
@@ -487,18 +512,21 @@ function SchoolAppContent() {
       setMessengerBootstrap(null);
       return;
     }
-    if (!navigator.onLine) {
+    if (!navigator.onLine || !isFirebaseConfigured || !db) {
       const cached = await loadMessengerCache<CentralMessengerBootstrapResponse>(currentActiveUser.uid);
       if (cached) setMessengerBootstrap(cached);
       return;
     }
-    const headers = await getCentralAuthHeadersRef.current();
-    if (!headers.Authorization) return;
     if (!silent) setMessengerLoading(true);
     try {
-      const resp = await fetch('/api/central-messenger/bootstrap', { headers });
-      if (!resp.ok) return;
-      const data = (await resp.json()) as CentralMessengerBootstrapResponse;
+      const inputs = directoryInputsRef.current;
+      const data = await loadCentralMessengerBootstrap({
+        actor: currentActiveUser,
+        settings: inputs.settings,
+        usersList: inputs.usersList,
+        students: inputs.students,
+        teachers: inputs.teachers,
+      });
       if (!data.ok) return;
 
       const convs = data.conversations || [];
@@ -591,33 +619,37 @@ function SchoolAppContent() {
 
   const flushOfflineMessengerQueue = useCallback(async () => {
     const currentActiveUser = activeUserRef.current;
-    if (!navigator.onLine || !currentActiveUser) return;
+    if (!navigator.onLine || !currentActiveUser || !isFirebaseConfigured || !db) return;
     const pendingMsgs = await listPendingMessengerMessages();
     if (pendingMsgs.length === 0) return;
-    const headers = await getCentralAuthHeadersRef.current();
-    if (!headers.Authorization) return;
+    const inputs = directoryInputsRef.current;
+    const directory = buildMessengerDirectory({
+      actor: currentActiveUser,
+      usersList: inputs.usersList,
+      students: inputs.students,
+      teachers: inputs.teachers,
+    });
     for (const item of pendingMsgs) {
       try {
         const p = item.payload || {};
-        const resp = await fetch('/api/central-messenger/send', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...headers },
-          body: JSON.stringify({
-            kind: item.conversationType,
-            conversationId: item.conversationId,
-            text: item.text,
-            clientMessageId: item.clientMessageId,
-            clientCreatedAt: item.clientCreatedAt,
-            className: p.className,
-            section: p.section,
-            includeParents: p.includeParents,
-          }),
+        await sendCentralMessageInFirestore({
+          actor: currentActiveUser,
+          settings: inputs.settings,
+          directory,
+          conversationId: item.conversationId,
+          conversationType: item.conversationType,
+          className: p.className,
+          section: p.section,
+          includeParentsCopy: Boolean(p.includeParents),
+          text: item.text,
+          clientMessageId: item.clientMessageId,
         });
-        if (resp.ok || (resp.status >= 400 && resp.status < 500)) {
+        await removePendingMessengerMessage(item.clientMessageId);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        if (msg.includes('not permitted') || msg.includes('Invalid message') || msg.includes('not found')) {
           await removePendingMessengerMessage(item.clientMessageId);
         }
-      } catch {
-        // retry on next online event
       }
     }
     await fetchCentralBootstrap(true);
@@ -681,6 +713,25 @@ function SchoolAppContent() {
     };
   }, [activeUser?.uid, fetchCentralBootstrap, flushOfflineMessengerQueue]);
 
+  // Foreground FCM push listener
+  useEffect(() => {
+    if (!activeUser?.uid || settings.pushEnabled === false) return;
+    const unsub = subscribeForegroundFcmMessages(settings, (payload) => {
+      void fetchCentralBootstrap(true);
+      const title =
+        payload.notification?.title || payload.data?.title || settings.nameBn || 'School Alert';
+      const body = payload.notification?.body || payload.data?.body || '';
+      if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && body) {
+        try {
+          new Notification(title, { body, icon: '/pwa-192x192.png' });
+        } catch {
+          // ignore OS notification display error
+        }
+      }
+    });
+    return unsub;
+  }, [activeUser?.uid, settings, fetchCentralBootstrap]);
+
   useEffect(() => {
     const applyDeepLink = (params: {
       openMessenger?: boolean;
@@ -741,65 +792,6 @@ function SchoolAppContent() {
     if (!navigator.onLine || !activeUser) return;
 
     await flushOfflineMessengerQueue();
-
-    if (portalSession?.token) {
-      const ops = await listPendingOperations();
-      const portalAttendanceOps = ops.filter(
-        (o) =>
-          (o.status === 'Pending' || o.status === 'Failed') &&
-          o.type === 'attendance' &&
-          o.payload?._portalRawToken
-      );
-      if (portalAttendanceOps.length > 0) {
-        setSyncing(true);
-        try {
-          for (const op of portalAttendanceOps) {
-            await updateOperationStatus(op.operationId, 'Syncing');
-            try {
-              const p = op.payload || {};
-              const resp = await fetch('/api/portal/qr-scan', {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${portalSession.token}`,
-                },
-                body: JSON.stringify({
-                  rawToken: p._portalRawToken,
-                  scanMode: p._portalScanMode || p.eventType || 'Entry',
-                  eventId: op.operationId,
-                  eventTime: p.eventTime || op.createdAtIso,
-                  deviceId: p.deviceId || 'offline_device',
-                  deviceName: p.deviceName || 'Offline Scanner',
-                  isLate: Boolean(p.isLate),
-                  isEarlyExit: Boolean(p.isEarlyExit),
-                  sendWhatsapp: true,
-                  sendAlerts: true,
-                  whatsappMessage: (p._gateAlertMeta as { messageBn?: string } | undefined)?.messageBn,
-                  messageEn: (p._gateAlertMeta as { messageEn?: string } | undefined)?.messageEn,
-                }),
-              });
-              if (resp.ok || resp.status === 409) {
-                await updateOperationStatus(op.operationId, 'Synced', undefined);
-              } else {
-                await updateOperationStatus(op.operationId, 'Failed', `HTTP ${resp.status}`);
-              }
-            } catch (err) {
-              await updateOperationStatus(
-                op.operationId,
-                'Failed',
-                err instanceof Error ? err.message : 'Sync failed'
-              );
-            }
-          }
-          await clearSyncedOperations();
-          await refreshPending();
-          await fetchCentralBootstrap();
-        } finally {
-          setSyncing(false);
-        }
-      }
-      return;
-    }
 
     if (!firebaseUser || !isFirebaseConfigured || !db) return;
 
@@ -880,6 +872,14 @@ function SchoolAppContent() {
                 studentId: string;
                 studentNameBn: string;
                 studentNameEn: string;
+                personType?: string;
+                className?: string;
+                section?: string;
+                studentCode?: string;
+                designation?: string;
+                timeLabel?: string;
+                dateStr?: string;
+                evaluationSummary?: string;
                 scanMode: string;
                 eventId: string;
                 eventTime: string;
@@ -954,14 +954,29 @@ function SchoolAppContent() {
           await updateOperationStatus(op.operationId, 'Synced', undefined);
 
           if (op.type === 'attendance' && gateAlertMeta && gateAlertMeta.guardianOptIn !== false) {
-            const headers = await getCentralAuthHeaders();
-            if (headers.Authorization) {
-              void fetch('/api/central-messenger/gate-alert', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', ...headers },
-                body: JSON.stringify(gateAlertMeta),
-              }).catch(() => {});
-            }
+            void recordGateScanAlertInFirestore({
+              actorUid: firebaseUser.uid,
+              actorName: activeUser.displayName || 'Scanner',
+              actorRole: activeUser.role,
+              settings: settingsRef.current,
+              studentId: gateAlertMeta.studentId || undefined,
+              personType: gateAlertMeta.personType || 'student',
+              personName:
+                gateAlertMeta.studentNameBn ||
+                gateAlertMeta.studentNameEn ||
+                gateAlertMeta.recipientName ||
+                'Student',
+              studentCode: gateAlertMeta.studentCode || '',
+              className: gateAlertMeta.className || '',
+              section: gateAlertMeta.section || '',
+              designation: gateAlertMeta.designation || '',
+              eventType: gateAlertMeta.scanMode || 'Entry',
+              timeLabel: gateAlertMeta.timeLabel || '',
+              dateStr: gateAlertMeta.dateStr || '',
+              evaluationSummary: gateAlertMeta.evaluationSummary || '',
+              eventId: gateAlertMeta.eventId,
+              eventTime: gateAlertMeta.eventTime,
+            }).catch(() => {});
           }
         } catch (err) {
           await updateOperationStatus(
@@ -981,12 +996,10 @@ function SchoolAppContent() {
     }
   }, [
     activeUser,
-    portalSession?.token,
     firebaseUser,
     refreshPending,
     flushOfflineMessengerQueue,
     fetchCentralBootstrap,
-    getCentralAuthHeaders,
   ]);
 
   useEffect(() => {
@@ -995,7 +1008,7 @@ function SchoolAppContent() {
     }
   }, [isOffline, activeUser, handleSyncNow]);
 
-  // Auth listener & server-verified Super Admin authorization
+  // Pure Firebase Auth listener & Firestore profile bootstrap
   useEffect(() => {
     if (!isFirebaseConfigured || !auth || !db) {
       setAuthReady(true);
@@ -1005,51 +1018,28 @@ function SchoolAppContent() {
       setFirebaseUser(fbUser);
       if (!fbUser) {
         lastAuthUidRef.current = null;
+        primarySuperAdminRef.current = false;
         setUserAccount(null);
         setAuthReady(true);
-        setMode((prev) => (portalSession ? prev : 'public'));
+        setMode('public');
         return;
       }
 
       try {
-        let serverSession: {
-          isSuperAdmin?: boolean;
-          isPrimarySuperAdmin?: boolean;
-          accountStatus?: 'active' | 'disabled';
-          providerId?: string;
-          superAdminConfigured?: boolean;
-          role?: string;
-          firestoreSynced?: boolean;
-        } = {};
-        try {
-          const idToken = await fbUser.getIdToken();
-          const sessResp = await fetch('/api/auth/session', {
-            headers: { Authorization: `Bearer ${idToken}` },
-          });
-          if (sessResp.ok) {
-            serverSession = (await sessResp.json()) as typeof serverSession;
-          }
-        } catch {
-          // Offline or API unreachable
-        }
-
-        const isServerPrimarySuperAdmin = Boolean(
-          serverSession.isPrimarySuperAdmin ?? serverSession.isSuperAdmin
-        );
-        const superAdminConfigured = serverSession.superAdminConfigured ?? true;
-        serverPrimarySuperAdminRef.current = isServerPrimarySuperAdmin;
+        const superAdminConfigured = hasConfiguredSuperAdminEmail();
         superAdminConfiguredRef.current = superAdminConfigured;
-        if (typeof serverSession.superAdminConfigured === 'boolean') {
-          setServerCapabilities((prev) => ({
-            ...prev,
-            superAdminConfigured: serverSession.superAdminConfigured,
-          }));
-        }
 
-        const resolvedProviderId =
-          serverSession.providerId ||
-          fbUser.providerData?.[0]?.providerId ||
-          'password';
+        const adminRef = doc(db, 'admins', fbUser.uid);
+        const existingAdminSnap = await getDoc(adminRef).catch(() => null);
+        const hasAdminRecord = Boolean(
+          existingAdminSnap?.exists() && existingAdminSnap.data()?.role === 'super_admin'
+        );
+        const isPrimarySuperAdmin =
+          isEmailPrimarySuperAdmin(fbUser.email) || (!superAdminConfigured && hasAdminRecord);
+
+        primarySuperAdminRef.current = isPrimarySuperAdmin;
+
+        const resolvedProviderId = fbUser.providerData?.[0]?.providerId || 'password';
         const nowIso = new Date().toISOString();
         const safePhotoUrl =
           fbUser.photoURL && /^https?:\/\//i.test(fbUser.photoURL)
@@ -1070,13 +1060,10 @@ function SchoolAppContent() {
         }
 
         if (snapExists && snapData) {
-          const isDisabled =
-            !isServerPrimarySuperAdmin &&
-            (snapData.accountStatus === 'disabled' || serverSession.accountStatus === 'disabled');
+          const isDisabled = !isPrimarySuperAdmin && snapData.accountStatus === 'disabled';
           if (isDisabled) {
             await signOut(auth).catch(() => {});
             setUserAccount(null);
-            setPortalSession(null);
             setMode('public');
             setAuthBannerMsg(
               'এই অ্যাকাউন্টটি অ্যাডমিন কর্তৃক নিষ্ক্রিয় (Disabled) করা হয়েছে। অনুগ্রহ করে স্কুল প্রশাসনের সাথে যোগাযোগ করুন।'
@@ -1084,7 +1071,7 @@ function SchoolAppContent() {
             return;
           }
 
-          const inferredAssignmentStatus = isServerPrimarySuperAdmin
+          const inferredAssignmentStatus = isPrimarySuperAdmin
             ? 'linked'
             : snapData.assignmentStatus ||
               (snapData.linkedStudentId ||
@@ -1095,17 +1082,15 @@ function SchoolAppContent() {
 
           const account: UserAccount = {
             ...snapData,
-            isPrimarySuperAdmin: isServerPrimarySuperAdmin,
-            accountStatus: isServerPrimarySuperAdmin
-              ? 'active'
-              : snapData.accountStatus || 'active',
+            isPrimarySuperAdmin,
+            accountStatus: isPrimarySuperAdmin ? 'active' : snapData.accountStatus || 'active',
             assignmentStatus: inferredAssignmentStatus,
             emailVerified: fbUser.emailVerified,
             providerId: resolvedProviderId,
             lastLoginAt: nowIso,
           };
 
-          if (isServerPrimarySuperAdmin) {
+          if (isPrimarySuperAdmin) {
             const needsPrimarySync =
               snapData.role !== 'super_admin' ||
               snapData.accountStatus === 'disabled' ||
@@ -1113,7 +1098,7 @@ function SchoolAppContent() {
               snapData.providerId !== resolvedProviderId;
             account.role = 'super_admin';
             let primaryWriteFailed = false;
-            if (needsPrimarySync || !serverSession.firestoreSynced) {
+            if (needsPrimarySync) {
               await updateDoc(userRef, {
                 role: 'super_admin',
                 accountStatus: 'active',
@@ -1125,9 +1110,7 @@ function SchoolAppContent() {
                 primaryWriteFailed = true;
               });
             }
-            const adminRef = doc(db, 'admins', fbUser.uid);
-            const adminSnap = await getDoc(adminRef).catch(() => null);
-            if (!adminSnap || !adminSnap.exists()) {
+            if (!existingAdminSnap || !existingAdminSnap.exists()) {
               await setDoc(adminRef, {
                 uid: fbUser.uid,
                 email: fbUser.email || '',
@@ -1137,13 +1120,12 @@ function SchoolAppContent() {
                 primaryWriteFailed = true;
               });
             }
-            if (primaryWriteFailed && snapData.role !== 'super_admin' && !serverSession.firestoreSynced) {
+            if (primaryWriteFailed && snapData.role !== 'super_admin') {
               setAuthBannerMsg(
-                `Primary Super Admin (${fbUser.email}, UID: ${fbUser.uid}) verified via SUPER_ADMIN_EMAIL. Add FIREBASE_SERVICE_ACCOUNT_JSON to Cloudflare Secrets or set users/${fbUser.uid}.role = "super_admin" in Firestore Console to enable Firestore writes.`
+                `Primary Super Admin (${fbUser.email}, UID: ${fbUser.uid}) verified. Set admins/${fbUser.uid} or users/${fbUser.uid}.role = "super_admin" in Firebase Firestore Console to enable Firestore writes.`
               );
             }
           } else {
-            // If SUPER_ADMIN_EMAIL changed and a stale account still had isPrimarySuperAdmin, strip privilege
             if (superAdminConfigured && snapData.isPrimarySuperAdmin && account.role === 'super_admin') {
               account.role = 'school_admin';
             }
@@ -1156,32 +1138,20 @@ function SchoolAppContent() {
           }
 
           setUserAccount(account);
-          setPortalSession(null);
           if (lastAuthUidRef.current !== fbUser.uid) {
             lastAuthUidRef.current = fbUser.uid;
             setActiveTab(getDefaultTabForUser(account, settingsRef.current));
           }
         } else {
-          if (!isServerPrimarySuperAdmin && serverSession.accountStatus === 'disabled') {
-            await signOut(auth).catch(() => {});
-            setUserAccount(null);
-            setPortalSession(null);
-            setMode('public');
-            setAuthBannerMsg(
-              'এই অ্যাকাউন্টটি অ্যাডমিন কর্তৃক নিষ্ক্রিয় (Disabled) করা হয়েছে। অনুগ্রহ করে স্কুল প্রশাসনের সাথে যোগাযোগ করুন।'
-            );
-            return;
-          }
-
-          const initialRole = isServerPrimarySuperAdmin ? 'super_admin' : 'student';
-          const initialAssignmentStatus = isServerPrimarySuperAdmin ? 'linked' : 'pending';
+          const initialRole = isPrimarySuperAdmin ? 'super_admin' : 'student';
+          const initialAssignmentStatus = isPrimarySuperAdmin ? 'linked' : 'pending';
           const newAccount: UserAccount = {
             uid: fbUser.uid,
             displayName: fbUser.displayName || fbUser.email || 'School User',
             email: fbUser.email || '',
             role: initialRole,
             assignmentStatus: initialAssignmentStatus,
-            isPrimarySuperAdmin: isServerPrimarySuperAdmin,
+            isPrimarySuperAdmin,
             accountStatus: 'active',
             emailVerified: fbUser.emailVerified,
             providerId: resolvedProviderId,
@@ -1204,11 +1174,11 @@ function SchoolAppContent() {
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
             };
-            if (!isServerPrimarySuperAdmin) {
+            if (!isPrimarySuperAdmin) {
               clientDocPayload.isPrimarySuperAdmin = false;
             }
             await setDoc(userRef, clientDocPayload);
-            if (isServerPrimarySuperAdmin) {
+            if (isPrimarySuperAdmin) {
               await setDoc(doc(db, 'admins', fbUser.uid), {
                 uid: fbUser.uid,
                 email: newAccount.email,
@@ -1219,13 +1189,12 @@ function SchoolAppContent() {
           } catch {
             clientBootstrapError = true;
           }
-          if (isServerPrimarySuperAdmin && clientBootstrapError && !serverSession.firestoreSynced) {
+          if (isPrimarySuperAdmin && clientBootstrapError) {
             setAuthBannerMsg(
-              `Primary Super Admin (${fbUser.email}, UID: ${fbUser.uid}) verified via SUPER_ADMIN_EMAIL. Add FIREBASE_SERVICE_ACCOUNT_JSON to Cloudflare Secrets (or create admins/${fbUser.uid} with role "super_admin" in Firestore) to enable Firestore writes.`
+              `Primary Super Admin (${fbUser.email}, UID: ${fbUser.uid}) detected. Create admins/${fbUser.uid} with role "super_admin" in Firebase Firestore Console to enable Firestore writes.`
             );
           }
           setUserAccount(newAccount);
-          setPortalSession(null);
           if (lastAuthUidRef.current !== fbUser.uid) {
             lastAuthUidRef.current = fbUser.uid;
             setActiveTab(getDefaultTabForUser(newAccount, settingsRef.current));
@@ -1242,18 +1211,18 @@ function SchoolAppContent() {
 
   // Real-time role, accountStatus, and profile-link listener so role changes take effect immediately
   useEffect(() => {
-    if (!authReady || !firebaseUser || portalSession || !isFirebaseConfigured || !db) return;
+    if (!authReady || !firebaseUser || !isFirebaseConfigured || !db) return;
     const unsub = onSnapshot(
       doc(db, 'users', firebaseUser.uid),
       (snap) => {
         if (!snap.exists()) return;
         const snapData = snap.data() as UserAccount;
-        const effectivePrimary = serverPrimarySuperAdminRef.current;
+        const effectivePrimary =
+          primarySuperAdminRef.current || isEmailPrimarySuperAdmin(firebaseUser.email);
 
         if (!effectivePrimary && snapData.accountStatus === 'disabled') {
           void signOut(auth).catch(() => {});
           setUserAccount(null);
-          setPortalSession(null);
           setMode('public');
           setAuthBannerMsg(
             'এই অ্যাকাউন্টটি অ্যাডমিন কর্তৃক নিষ্ক্রিয় (Disabled) করা হয়েছে। অনুগ্রহ করে স্কুল প্রশাসনের সাথে যোগাযোগ করুন।'
@@ -1308,7 +1277,7 @@ function SchoolAppContent() {
       (err) => console.warn('User profile listener warning:', err)
     );
     return unsub;
-  }, [authReady, firebaseUser, portalSession]);
+  }, [authReady, firebaseUser]);
 
   // Keep active workspace tab valid whenever a user's role or permission matrix changes
   useEffect(() => {
@@ -1447,7 +1416,7 @@ function SchoolAppContent() {
 
   // Notices listener (respects audience rules)
   useEffect(() => {
-    if (portalSession || !isFirebaseConfigured || !db) return;
+    if (!isFirebaseConfigured || !db) return;
     const role = userAccount?.role;
     const isStaff =
       role &&
@@ -1472,7 +1441,7 @@ function SchoolAppContent() {
       (err) => console.warn('Notices listener warning:', err)
     );
     return unsub;
-  }, [userAccount, portalSession]);
+  }, [userAccount]);
 
   // Role-gated authenticated listeners
   const activeLinkedStudentIdsKey = JSON.stringify(
@@ -1480,7 +1449,7 @@ function SchoolAppContent() {
   );
 
   useEffect(() => {
-    if (!authReady || !firebaseUser || !userAccount || portalSession || !isFirebaseConfigured || !db) return;
+    if (!authReady || !firebaseUser || !userAccount || !isFirebaseConfigured || !db) return;
 
     const uid = firebaseUser.uid;
     const role = userAccount.role;
@@ -1924,7 +1893,6 @@ function SchoolAppContent() {
     userAccount?.role,
     userAccount?.linkedStudentId,
     activeLinkedStudentIdsKey,
-    portalSession,
   ]);
 
   const activeRole = activeUser?.role || '';
@@ -1936,27 +1904,13 @@ function SchoolAppContent() {
   );
 
   const unifiedSummary = useMemo(() => {
-    const centralDoc = portalSession ? portalSummary || firestoreSummary : firestoreSummary;
-    const hasFullStudents = portalSession
-      ? Boolean(
-          activeUser &&
-            (hasPermission(activeUser, settings, 'students_view') ||
-              hasPermission(activeUser, settings, 'daily_eval') ||
-              hasPermission(activeUser, settings, 'class_attendance') ||
-              hasPermission(activeUser, settings, 'finance_fees') ||
-              hasPermission(activeUser, settings, 'exams_marks'))
-        )
-      : isStaffActive;
-    const hasFullTeachers = portalSession
-      ? Boolean(activeUser && hasPermission(activeUser, settings, 'teachers_manage'))
-      : isHeadActive;
     return resolveUnifiedSchoolSummary({
-      centralDoc,
+      centralDoc: firestoreSummary,
       settings,
-      hasFullStudents,
+      hasFullStudents: isStaffActive,
       students,
       studentsPublic,
-      hasFullTeachers,
+      hasFullTeachers: isHeadActive,
       teachers,
       teachersPublic,
       notices,
@@ -1967,10 +1921,7 @@ function SchoolAppContent() {
       evaluations,
     });
   }, [
-    portalSession,
-    portalSummary,
     firestoreSummary,
-    activeUser,
     settings,
     isStaffActive,
     isHeadActive,
@@ -1986,7 +1937,7 @@ function SchoolAppContent() {
 
   // Keep central Firestore school_summary/main synchronized whenever live staff data changes
   useEffect(() => {
-    if (!firebaseUser || !userAccount || portalSession || isOffline || !isFirebaseConfigured || !db) return;
+    if (!firebaseUser || !userAccount || isOffline || !isFirebaseConfigured || !db) return;
     const role = userAccount.role;
     const isAdmin = role === 'super_admin' || role === 'school_admin';
     const isHead = isAdmin || role === 'head_teacher';
@@ -2022,7 +1973,6 @@ function SchoolAppContent() {
   }, [
     firebaseUser,
     userAccount,
-    portalSession,
     isOffline,
     settings,
     students,
@@ -2035,410 +1985,6 @@ function SchoolAppContent() {
     firestoreSummary,
   ]);
 
-  // Staff/Admin: Sync school snapshot to server for ID+Password portal logins & flush pending credential writes
-  useEffect(() => {
-    if (!firebaseUser || !userAccount || portalSession || isOffline) return;
-    const role = userAccount.role;
-    const isAdmin = role === 'super_admin' || role === 'school_admin';
-    const isHead = isAdmin || role === 'head_teacher';
-    const isTeacher = isHead || role === 'teacher';
-    const isAccountant = isHead || role === 'accountant';
-    const isStaff = isTeacher || isAccountant || role === 'receptionist' || role === 'staff';
-    if (!isStaff) return;
-
-    const timer = window.setTimeout(async () => {
-      try {
-        const idToken = await firebaseUser.getIdToken().catch(() => null);
-        if (!idToken) return;
-        await fetch('/api/admin/portal-sync', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`,
-          },
-          body: JSON.stringify({
-            settings,
-            schoolSummary: unifiedSummary,
-            banners: isHead ? banners : undefined,
-            notices,
-            students,
-            teachers: isHead ? teachers : undefined,
-            qrTokens,
-            scanners,
-            attendance,
-            evaluations,
-            examMarks: isTeacher ? examMarks : undefined,
-            fees: isAccountant || role === 'receptionist' ? fees : undefined,
-            ledger: isAccountant ? ledger : undefined,
-            messages,
-            notifications: isHead || isAdmin ? notifications : undefined,
-            libraryBooks,
-          }),
-        });
-      } catch {
-        // ignore network hiccup
-      }
-    }, 1500);
-
-    return () => window.clearTimeout(timer);
-  }, [
-    firebaseUser,
-    userAccount,
-    portalSession,
-    isOffline,
-    settings,
-    unifiedSummary,
-    banners,
-    notices,
-    students,
-    teachers,
-    qrTokens,
-    scanners,
-    attendance,
-    evaluations,
-    examMarks,
-    fees,
-    ledger,
-    messages,
-    notifications,
-    libraryBooks,
-  ]);
-
-  const flushPortalPending = useCallback(async () => {
-    if (!firebaseUser || !userAccount || portalSession || isOffline) return;
-    if (['student', 'parent', 'scanner'].includes(userAccount.role)) return;
-
-    const cleanFields = (raw: Record<string, unknown>) => {
-      const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(raw)) {
-        if (v !== undefined) out[k] = v;
-      }
-      return out;
-    };
-
-    try {
-      const idToken = await firebaseUser.getIdToken().catch(() => null);
-      if (!idToken) return;
-      const resp = await fetch('/api/admin/portal-pending', {
-        headers: { Authorization: `Bearer ${idToken}` },
-      });
-      if (!resp.ok) return;
-      const data = (await resp.json()) as {
-        items?: {
-          id: string;
-          kind: string;
-          docId: string;
-          payload: Record<string, unknown>;
-        }[];
-      };
-      const items = data.items || [];
-      if (items.length === 0) return;
-
-      const ackIds: string[] = [];
-      for (const item of items) {
-        try {
-          const batch = writeBatch(db);
-          const now = serverTimestamp();
-          const payload = cleanFields(item.payload || {});
-
-          const cleanBase = { ...payload };
-          delete cleanBase.id;
-          delete cleanBase.createdAt;
-          delete cleanBase.updatedAt;
-
-          const upsertDoc = async (
-            colName: string,
-            docId: string,
-            creatorField: 'createdBy' | 'recordedBy' | 'collectedBy' | 'updatedBy' | null,
-            includeUpdatedAt = true
-          ) => {
-            const ref = doc(db, colName, docId);
-            const snap = await getDoc(ref).catch(() => null);
-            const dataToWrite: Record<string, unknown> = { ...cleanBase };
-            if (snap && snap.exists()) {
-              const ex = snap.data();
-              dataToWrite.createdAt = ex.createdAt || now;
-              if (creatorField) {
-                dataToWrite[creatorField] = ex[creatorField] || firebaseUser.uid;
-              }
-            } else {
-              dataToWrite.createdAt = now;
-              if (creatorField) {
-                dataToWrite[creatorField] = firebaseUser.uid;
-              }
-            }
-            if (includeUpdatedAt) {
-              dataToWrite.updatedAt = now;
-            }
-            batch.set(ref, dataToWrite, { merge: true });
-          };
-
-          if (item.kind === 'evaluation') {
-            const evalRef = doc(db, 'daily_evaluations', item.docId);
-            const existingSnap = await getDoc(evalRef).catch(() => null);
-            if (existingSnap && existingSnap.exists()) {
-              batch.update(evalRef, {
-                homeworkStatus: cleanBase.homeworkStatus,
-                classworkStatus: cleanBase.classworkStatus,
-                participation: cleanBase.participation,
-                behavior: cleanBase.behavior,
-                comment: String(cleanBase.comment || '').slice(0, 400),
-                operationId: String(cleanBase.operationId || item.docId).slice(0, 128),
-                updatedAt: now,
-              });
-            } else {
-              batch.set(evalRef, {
-                ...cleanBase,
-                teacherUid: firebaseUser.uid,
-                createdAt: now,
-                updatedAt: now,
-              });
-            }
-          } else if (item.kind === 'message') {
-            batch.set(doc(db, 'messages', item.docId), {
-              ...cleanBase,
-              senderUid: firebaseUser.uid,
-              senderName:
-                String(cleanBase.senderName || userAccount.displayName || 'Teacher').slice(0, 160) ||
-                'Teacher',
-              senderRole:
-                String(cleanBase.senderRole || userAccount.role || 'teacher').slice(0, 60) ||
-                'teacher',
-              recipientName: String(cleanBase.recipientName || 'Recipient').slice(0, 160) || 'Recipient',
-              recipientPhone: String(cleanBase.recipientPhone || '').slice(0, 40),
-              createdAt: now,
-            });
-          } else if (item.kind === 'attendance') {
-            const attRef = doc(db, 'attendance_events', item.docId);
-            const existingSnap = await getDoc(attRef).catch(() => null);
-            if (existingSnap && existingSnap.exists()) {
-              batch.update(attRef, {
-                eventType: cleanBase.eventType,
-                timeLabel: String(cleanBase.timeLabel || '').slice(0, 20),
-                subject: String(cleanBase.subject || '').slice(0, 100),
-                deviceId: String(cleanBase.deviceId || 'profile_attendance').slice(0, 128),
-                deviceName: String(cleanBase.deviceName || 'Class Attendance').slice(0, 120),
-                operationId: String(cleanBase.operationId || item.docId).slice(0, 128),
-                isLate: Boolean(cleanBase.isLate),
-                isEarlyExit: Boolean(cleanBase.isEarlyExit),
-                recordedBy: firebaseUser.uid,
-              });
-            } else {
-              batch.set(attRef, {
-                ...cleanBase,
-                recordedBy: firebaseUser.uid,
-                createdAt: now,
-              });
-            }
-          } else if (item.kind === 'exam_mark') {
-            await upsertDoc('exam_marks', item.docId, 'recordedBy', true);
-          } else if (item.kind === 'exam_mark_delete') {
-            batch.delete(doc(db, 'exam_marks', item.docId));
-          } else if (item.kind === 'student_upsert') {
-            await upsertDoc('students', item.docId, 'createdBy', true);
-            batch.set(
-              doc(db, 'student_public_profiles', item.docId),
-              {
-                studentCode: String(cleanBase.studentCode || ''),
-                nameBn: String(cleanBase.nameBn || ''),
-                nameEn: String(cleanBase.nameEn || ''),
-                className: String(cleanBase.className || ''),
-                section: String(cleanBase.section || ''),
-                roll: String(cleanBase.roll || ''),
-                academicYear: String(cleanBase.academicYear || ''),
-                photoUrl: String(cleanBase.photoUrl || ''),
-                status: String(cleanBase.status || 'Active'),
-                updatedBy: firebaseUser.uid,
-                updatedAt: now,
-              },
-              { merge: true }
-            );
-          } else if (item.kind === 'teacher_upsert') {
-            await upsertDoc('teachers', item.docId, 'createdBy', true);
-            batch.set(
-              doc(db, 'teacher_public_profiles', item.docId),
-              {
-                teacherCode: String(cleanBase.teacherCode || ''),
-                roleType: String(cleanBase.roleType || 'teacher'),
-                nameBn: String(cleanBase.nameBn || ''),
-                nameEn: String(cleanBase.nameEn || ''),
-                designationBn: String(cleanBase.designationBn || ''),
-                designationEn: String(cleanBase.designationEn || ''),
-                subject: String(cleanBase.subject || ''),
-                photoUrl: String(cleanBase.photoUrl || ''),
-                status: String(cleanBase.status || 'Active'),
-                updatedBy: firebaseUser.uid,
-                updatedAt: now,
-              },
-              { merge: true }
-            );
-          } else if (item.kind === 'qr_token_upsert') {
-            await upsertDoc('qr_tokens', item.docId, 'createdBy', true);
-          } else if (item.kind === 'fee_upsert') {
-            await upsertDoc('student_fees', item.docId, 'collectedBy', true);
-          } else if (item.kind === 'fee_delete') {
-            batch.delete(doc(db, 'student_fees', item.docId));
-          } else if (item.kind === 'ledger_upsert') {
-            await upsertDoc('finance_ledger', item.docId, 'recordedBy', false);
-          } else if (item.kind === 'ledger_delete') {
-            batch.delete(doc(db, 'finance_ledger', item.docId));
-          } else if (item.kind === 'notification') {
-            await upsertDoc('notification_queue', item.docId, 'createdBy', true);
-          } else if (item.kind === 'notification_delete') {
-            batch.delete(doc(db, 'notification_queue', item.docId));
-          } else if (item.kind === 'scanner_upsert') {
-            await upsertDoc('scanner_devices', item.docId, 'createdBy', true);
-          } else if (item.kind === 'notice_upsert') {
-            await upsertDoc('notices', item.docId, 'createdBy', true);
-          } else if (item.kind === 'notice_delete') {
-            batch.delete(doc(db, 'notices', item.docId));
-          } else if (item.kind === 'banner_upsert') {
-            await upsertDoc('home_banners', item.docId, 'createdBy', true);
-          } else if (item.kind === 'banner_delete') {
-            batch.delete(doc(db, 'home_banners', item.docId));
-          } else if (item.kind === 'settings_upsert') {
-            const sanitizedSettings = Object.fromEntries(
-              Object.entries(cleanBase).filter(([, v]) => v !== undefined)
-            );
-            batch.set(
-              doc(db, 'school_settings', 'main'),
-              { ...sanitizedSettings, updatedBy: firebaseUser.uid, updatedAt: now },
-              { merge: true }
-            );
-          } else if (item.kind === 'student_messenger_update') {
-            batch.update(doc(db, 'students', item.docId), {
-              ...cleanBase,
-              updatedAt: now,
-            });
-          } else if (item.kind === 'teacher_messenger_update') {
-            batch.update(doc(db, 'teachers', item.docId), {
-              ...cleanBase,
-              updatedAt: now,
-            });
-          } else if (item.kind === 'student_push_update') {
-            const newTokens = Array.isArray(cleanBase.pushTokens)
-              ? (cleanBase.pushTokens as string[]).filter(Boolean)
-              : [];
-            if (newTokens.length > 0) {
-              batch.update(doc(db, 'students', item.docId), {
-                pushTokens: arrayUnion(...newTokens.slice(0, 5)),
-                updatedAt: now,
-              });
-            }
-          } else if (item.kind === 'teacher_push_update') {
-            const newTokens = Array.isArray(cleanBase.pushTokens)
-              ? (cleanBase.pushTokens as string[]).filter(Boolean)
-              : [];
-            if (newTokens.length > 0) {
-              batch.update(doc(db, 'teachers', item.docId), {
-                pushTokens: arrayUnion(...newTokens.slice(0, 5)),
-                updatedAt: now,
-              });
-            }
-          }
-          await batch.commit();
-          ackIds.push(item.id);
-        } catch {
-          // skip failed item and continue
-        }
-      }
-      if (ackIds.length > 0) {
-        await fetch('/api/admin/portal-pending/ack', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`,
-          },
-          body: JSON.stringify({ ids: ackIds }),
-        });
-      }
-    } catch {
-      // ignore
-    }
-  }, [firebaseUser, userAccount, portalSession, isOffline]);
-
-  useEffect(() => {
-    void flushPortalPending();
-  }, [flushPortalPending]);
-
-  const fetchPortalData = useCallback(async (token: string) => {
-    const resp = await fetch('/api/portal/data', {
-      cache: 'no-store',
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (!resp.ok) return null;
-    const data = (await resp.json()) as {
-      settings?: SchoolSettings | null;
-      schoolSummary?: SchoolSummary | null;
-      students?: StudentPrivateRecord[];
-      teachers?: TeacherPrivateRecord[];
-      peerTeachers?: TeacherPrivateRecord[];
-      qrTokens?: QrToken[];
-      scanners?: ScannerDevice[];
-      attendance?: AttendanceEvent[];
-      evaluations?: DailyEvaluation[];
-      examMarks?: ExamMark[];
-      fees?: StudentFee[];
-      ledger?: FinanceLedgerEntry[];
-      banners?: HomeBanner[];
-      notices?: Notice[];
-      messages?: SchoolMessage[];
-      notifications?: NotificationQueueItem[];
-      libraryBooks?: LibraryBook[];
-    };
-    if (data.settings) {
-      setSettings(data.settings);
-      void cacheCoreSchoolData({ settings: data.settings });
-    }
-    if (data.schoolSummary) {
-      setPortalSummary(data.schoolSummary);
-      void cacheCoreSchoolData({ schoolSummary: data.schoolSummary });
-    }
-    if (Array.isArray(data.students)) {
-      setStudents(data.students);
-      void cacheCoreSchoolData({ studentsPrivate: data.students });
-    }
-    if (Array.isArray(data.teachers)) {
-      setTeachers(data.teachers);
-      void cacheCoreSchoolData({ teachersPrivate: data.teachers });
-    }
-    if (Array.isArray(data.peerTeachers)) setPeerTeachers(data.peerTeachers);
-    if (Array.isArray(data.qrTokens)) {
-      setQrTokens(data.qrTokens);
-      void cacheCoreSchoolData({ qrTokens: data.qrTokens });
-    }
-    if (Array.isArray(data.scanners)) setScanners(data.scanners);
-    if (Array.isArray(data.attendance)) {
-      setAttendance(data.attendance);
-      void cacheCoreSchoolData({ attendance: data.attendance });
-    }
-    if (Array.isArray(data.evaluations)) {
-      setEvaluations(data.evaluations);
-      void cacheCoreSchoolData({ evaluations: data.evaluations });
-    }
-    if (Array.isArray(data.examMarks)) {
-      setExamMarks(data.examMarks);
-      void cacheCoreSchoolData({ examMarks: data.examMarks });
-    }
-    if (Array.isArray(data.fees)) {
-      setFees(data.fees);
-      void cacheCoreSchoolData({ fees: data.fees });
-    }
-    if (Array.isArray(data.ledger)) setLedger(data.ledger);
-    if (Array.isArray(data.banners)) {
-      setBanners(data.banners);
-      void cacheCoreSchoolData({ banners: data.banners });
-    }
-    if (Array.isArray(data.notices)) {
-      setNotices(data.notices);
-      void cacheCoreSchoolData({ notices: data.notices });
-    }
-    if (Array.isArray(data.messages)) setMessages(data.messages);
-    if (Array.isArray(data.notifications)) setNotifications(data.notifications);
-    if (Array.isArray(data.libraryBooks)) setLibraryBooks(data.libraryBooks);
-    return data;
-  }, []);
-
   const handleCredentialLogin = async (
     identifier: string,
     password: string
@@ -2446,123 +1992,51 @@ function SchoolAppContent() {
     if (!navigator.onLine) {
       return t('noInternetLogin');
     }
-    const cleanId = identifier.trim();
-    try {
-      const resp = await fetch('/api/portal/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId: cleanId, password }),
-      });
-      const data = (await resp.json()) as {
-        token?: string;
-        user?: UserAccount;
-        error?: string;
-      };
-      if (resp.ok && data.token && data.user) {
-        const nextSession = { token: data.token, user: data.user };
-        setPortalSession(nextSession);
-        try {
-          window.localStorage.setItem(PORTAL_SESSION_STORAGE_KEY, JSON.stringify(nextSession));
-        } catch {
-          // Ignore storage error
-        }
-        const loaded = await fetchPortalData(data.token);
-        setActiveTab(getDefaultTabForUser(data.user, loaded?.settings || settingsRef.current));
-        setMode('workspace');
-        return null;
-      }
-      const isUsernameAlias =
-        cleanId.includes('@') && !cleanId.split('@')[1]?.includes('.');
-
-      if (isUsernameAlias) {
-        if (!isFirebaseConfigured || !auth) {
-          return lang === 'bn'
-            ? 'Firebase কনফিগার করা হয়নি। প্রথমে Cloudflare Pages-এ Firebase যুক্ত করুন।'
-            : 'Firebase is not configured yet. Configure Firebase in Cloudflare Pages first.';
-        }
-        const unameResp = await fetch('/api/auth/username-login', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username: cleanId, password }),
-        });
-        const unameData = (await unameResp.json().catch(() => ({}))) as {
-          ok?: boolean;
-          firebaseEmail?: string;
-          error?: string;
-        };
-        if (!unameResp.ok || !unameData.firebaseEmail) {
-          return (
-            unameData.error ||
-            (lang === 'bn'
-              ? 'ইউজারনেম বা পাসওয়ার্ড সঠিক নয়।'
-              : 'Invalid username or password.')
-          );
-        }
-        try {
-          await signInWithEmailAndPassword(auth, unameData.firebaseEmail, password);
-          setPortalSession(null);
-          setMode('workspace');
-          return null;
-        } catch (fbErr) {
-          return fbErr instanceof Error
-            ? fbErr.message
-            : lang === 'bn'
-              ? 'Firebase লগইন ব্যর্থ হয়েছে।'
-              : 'Firebase sign-in failed.';
-        }
-      }
-
-      const { email: normalizedFirebaseEmail } = normalizePortalIdentifierToEmail(cleanId);
-      if (normalizedFirebaseEmail) {
-        if (!isFirebaseConfigured || !auth) {
-          return lang === 'bn'
-            ? 'Firebase কনফিগার করা হয়নি। প্রথমে Cloudflare Pages-এ Firebase যুক্ত করুন।'
-            : 'Firebase is not configured yet. Configure Firebase in Cloudflare Pages first.';
-        }
-        try {
-          await signInWithEmailAndPassword(auth, normalizedFirebaseEmail, password);
-          setPortalSession(null);
-          setMode('workspace');
-          return null;
-        } catch (fbErr) {
-          const code = (fbErr as { code?: string })?.code || '';
-          if (
-            code === 'auth/invalid-credential' ||
-            code === 'auth/wrong-password' ||
-            code === 'auth/user-not-found' ||
-            code === 'auth/invalid-email'
-          ) {
-            return lang === 'bn'
-              ? 'ইমেইল/ইউজার আইডি বা পাসওয়ার্ড সঠিক নয়।'
-              : 'Invalid Email/User ID or password.';
-          }
-          if (code === 'auth/too-many-requests') {
-            return lang === 'bn'
-              ? 'অনেকবার ভুল প্রচেষ্টা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।'
-              : 'Too many attempts. Please wait and try again.';
-          }
-          if (code === 'auth/user-disabled') {
-            return lang === 'bn'
-              ? 'এই অ্যাকাউন্টটি সাময়িকভাবে বন্ধ রয়েছে।'
-              : 'This account has been disabled.';
-          }
-          return fbErr instanceof Error
-            ? fbErr.message
-            : lang === 'bn'
-              ? 'ইমেইল লগইন ব্যর্থ হয়েছে।'
-              : 'Email sign-in failed.';
-        }
-      }
-      return (
-        data.error ||
-        (lang === 'bn'
-          ? 'ইমেইল/ইউজার আইডি বা পাসওয়ার্ড সঠিক নয়।'
-          : 'Invalid Email/User ID or password.')
-      );
-    } catch {
+    if (!isFirebaseConfigured || !auth) {
       return lang === 'bn'
-        ? 'সার্ভারে লগইন করতে ব্যর্থ হয়েছে।'
-        : 'Unable to reach portal login service.';
+        ? 'Firebase কনফিগার করা হয়নি। প্রথমে Firebase সেটআপ করুন।'
+        : 'Firebase is not configured yet. Configure Firebase settings first.';
+    }
+    const cleanId = identifier.trim();
+    const { email: normalizedFirebaseEmail } = normalizePortalIdentifierToEmail(cleanId);
+    if (!normalizedFirebaseEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedFirebaseEmail)) {
+      return lang === 'bn'
+        ? 'সঠিক ইমেইল বা ইউজার আইডি দিন।'
+        : 'Please enter a valid Email or User ID.';
+    }
+
+    try {
+      setAuthBannerMsg(null);
+      await signInWithEmailAndPassword(auth, normalizedFirebaseEmail, password);
+      setMode('workspace');
+      return null;
+    } catch (fbErr) {
+      const code = (fbErr as { code?: string })?.code || '';
+      if (
+        code === 'auth/invalid-credential' ||
+        code === 'auth/wrong-password' ||
+        code === 'auth/user-not-found' ||
+        code === 'auth/invalid-email'
+      ) {
+        return lang === 'bn'
+          ? 'ইমেইল/ইউজার আইডি বা পাসওয়ার্ড সঠিক নয়।'
+          : 'Invalid Email/User ID or password.';
+      }
+      if (code === 'auth/too-many-requests') {
+        return lang === 'bn'
+          ? 'অনেকবার ভুল প্রচেষ্টা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।'
+          : 'Too many attempts. Please wait and try again.';
+      }
+      if (code === 'auth/user-disabled') {
+        return lang === 'bn'
+          ? 'এই অ্যাকাউন্টটি সাময়িকভাবে বন্ধ রয়েছে।'
+          : 'This account has been disabled.';
+      }
+      return fbErr instanceof Error
+        ? fbErr.message
+        : lang === 'bn'
+          ? 'Firebase লগইন ব্যর্থ হয়েছে।'
+          : 'Firebase sign-in failed.';
     }
   };
 
@@ -2572,13 +2046,12 @@ function SchoolAppContent() {
     }
     if (!isFirebaseConfigured || !auth) {
       return lang === 'bn'
-        ? 'Firebase কনফিগার করা হয়নি। প্রথমে Cloudflare Pages বা System Config-এ Firebase সেটআপ করুন।'
-        : 'Firebase is not configured yet. Configure Firebase in Cloudflare Pages first.';
+        ? 'Firebase কনফিগার করা হয়নি। প্রথমে System Config-এ Firebase সেটআপ করুন।'
+        : 'Firebase is not configured yet. Configure Firebase settings first.';
     }
     try {
       setAuthBannerMsg(null);
       await signInWithPopup(auth, googleProvider);
-      setPortalSession(null);
       setMode('workspace');
       return null;
     } catch (err) {
@@ -2599,57 +2072,14 @@ function SchoolAppContent() {
     }
   };
 
-  useEffect(() => {
-    if (!portalSession?.token) return;
-    void fetchPortalData(portalSession.token).then((loaded) => {
-      if (loaded === null && navigator.onLine) {
-        setPortalSession(null);
-        try {
-          window.localStorage.removeItem(PORTAL_SESSION_STORAGE_KEY);
-        } catch {
-          // ignore
-        }
-      }
-    });
-  }, [portalSession?.token, fetchPortalData]);
-
   const handleSignOut = async () => {
     setAuthBannerMsg(null);
     await unregisterPushTokenOnLogout({
-      portalToken: portalSession?.token || null,
       user: activeUser || undefined,
     }).catch(() => {});
     setMessengerOpen(false);
     setMessengerBootstrap(null);
     seenNotificationIdsRef.current = null;
-    try {
-      window.localStorage.removeItem(PORTAL_SESSION_STORAGE_KEY);
-    } catch {
-      // ignore
-    }
-    if (portalSession) {
-      setPortalSession(null);
-      setPortalSummary(null);
-      setStudents([]);
-      setTeachers([]);
-      setPeerTeachers([]);
-      setQrTokens([]);
-      setScanners([]);
-      setMessages([]);
-      setAttendance([]);
-      setEvaluations([]);
-      setExamMarks([]);
-      setFees([]);
-      setLedger([]);
-      setNotifications([]);
-      setLibraryBooks([]);
-      setGuardianMessengerRecords([]);
-      setMessengerLogs([]);
-      setMessengerSettings(null);
-      setMode('public');
-      return;
-    }
-    setPortalSummary(null);
     setLibraryBooks([]);
     setGuardianMessengerRecords([]);
     setMessengerLogs([]);
@@ -2733,9 +2163,6 @@ function SchoolAppContent() {
         void registerPushForActiveUser({
           settings,
           user: activeUser,
-          portalToken: portalSession?.token || null,
-          serverVapidPublicKey: serverCapabilities.vapidPublicKey,
-          serverFirebasePushConfig: serverCapabilities.firebasePushConfig,
         });
       }
       return;
@@ -2754,14 +2181,7 @@ function SchoolAppContent() {
     } catch {
       // Ignore storage errors
     }
-  }, [
-    mode,
-    activeUser,
-    settings,
-    portalSession?.token,
-    serverCapabilities.vapidPublicKey,
-    serverCapabilities.firebasePushConfig,
-  ]);
+  }, [mode, activeUser, settings]);
 
   const handleAllowPushPrompt = async () => {
     if (!activeUser) return;
@@ -2775,9 +2195,6 @@ function SchoolAppContent() {
       await registerPushForActiveUser({
         settings,
         user: activeUser,
-        portalToken: portalSession?.token || null,
-        serverVapidPublicKey: serverCapabilities.vapidPublicKey,
-        serverFirebasePushConfig: serverCapabilities.firebasePushConfig,
       });
     } finally {
       setPushPromptBusy(false);
@@ -2796,20 +2213,15 @@ function SchoolAppContent() {
     setShowPushPrompt(false);
   };
 
-  const refreshPortal = () =>
-    portalSession ? fetchPortalData(portalSession.token).then(() => undefined) : Promise.resolve();
-
   const totalPendingCount = pendingOps.length + pendingUploads.length;
   const messengerUnreadCount = messengerBootstrap?.unreadCount || 0;
 
   const handleDismissAnnouncementPopup = async (notifId: string) => {
+    if (!activeUser) return;
     try {
-      const headers = await getCentralAuthHeaders();
-      if (!headers.Authorization) return;
-      await fetch('/api/central-messenger/read', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...headers },
-        body: JSON.stringify({ notificationIds: [notifId], dismissPopupOnly: true }),
+      await markMessengerReadInFirestore({
+        actor: activeUser,
+        notificationIds: [notifId],
       });
       await fetchCentralBootstrap(true);
     } catch {
@@ -2822,17 +2234,12 @@ function SchoolAppContent() {
     category: string;
     conversationId?: string;
   }) => {
-    try {
-      const headers = await getCentralAuthHeaders();
-      if (headers.Authorization) {
-        void fetch('/api/central-messenger/read', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...headers },
-          body: JSON.stringify({ notificationIds: [notif.id] }),
-        }).then(() => fetchCentralBootstrap(true));
-      }
-    } catch {
-      // ignore
+    if (activeUser) {
+      void markMessengerReadInFirestore({
+        actor: activeUser,
+        notificationIds: [notif.id],
+        conversationId: notif.conversationId || undefined,
+      }).then(() => fetchCentralBootstrap(true));
     }
     setMessengerInitialCategory((notif.category || 'all') as MessengerCategory);
     setMessengerInitialConversationId(notif.conversationId || '');
@@ -2901,7 +2308,6 @@ function SchoolAppContent() {
               initialCategory={messengerInitialCategory}
               initialConversationId={messengerInitialConversationId}
               onRefresh={(silent) => fetchCentralBootstrap(Boolean(silent))}
-              getAuthHeaders={getCentralAuthHeaders}
             />
           </>
         )}
@@ -2922,7 +2328,6 @@ function SchoolAppContent() {
       onTabChange={setActiveTab}
       isOffline={isOffline}
       pendingCount={totalPendingCount}
-      isCredentialSession={isCredentialSession}
       onBackToPublic={() => setMode('public')}
       onSignOut={() => void handleSignOut()}
       messengerUnreadCount={messengerUnreadCount}
@@ -2963,7 +2368,6 @@ function SchoolAppContent() {
           isOffline={isOffline}
           syncing={syncing}
           seeding={seeding}
-          portalToken={portalSession?.token || null}
           onSyncNow={() => void handleSyncNow()}
           onSeedDemo={() => void handleSeedDemo()}
           onNavigate={(tab) => setActiveTab(tab as WorkspaceTab)}
@@ -2987,8 +2391,8 @@ function SchoolAppContent() {
             evaluations={evaluations}
             examMarks={examMarks}
             fees={fees}
-            portalToken={portalSession?.token || null}
-            onPortalSyncSuccess={refreshPortal}
+            isOffline={isOffline}
+            onPendingChanged={() => void refreshPending()}
             onOpenSettings={() => setActiveTab('settings')}
           />
         )}
@@ -3002,8 +2406,8 @@ function SchoolAppContent() {
           students={students}
           qrTokens={qrTokens}
           messages={messages}
-          portalToken={portalSession?.token || null}
-          onPortalSyncSuccess={refreshPortal}
+          isOffline={isOffline}
+          onPendingChanged={() => void refreshPending()}
           onOpenSettings={() => setActiveTab('settings')}
           onStartDailyEval={handleStartDailyEval}
         />
@@ -3028,8 +2432,6 @@ function SchoolAppContent() {
             initialSubject={evalContext.subject}
             initialDate={evalContext.date}
             fromProfile={evalContext.fromProfile}
-            portalToken={portalSession?.token || null}
-            onPortalEvalSuccess={refreshPortal}
           />
         )}
 
@@ -3047,9 +2449,6 @@ function SchoolAppContent() {
             attendance={attendance}
             evaluations={evaluations}
             isOffline={isOffline}
-            portalToken={portalSession?.token || null}
-            serverVapidPublicKey={serverCapabilities.vapidPublicKey}
-            onPortalSyncSuccess={refreshPortal}
             onPendingChanged={() => void refreshPending()}
           />
         )}
@@ -3061,8 +2460,8 @@ function SchoolAppContent() {
           settings={settings}
           students={students}
           examMarks={examMarks}
-          portalToken={portalSession?.token || null}
-          onPortalSyncSuccess={refreshPortal}
+          isOffline={isOffline}
+          onPendingChanged={() => void refreshPending()}
         />
       )}
 
@@ -3076,8 +2475,8 @@ function SchoolAppContent() {
             students={students}
             fees={fees}
             ledger={ledger}
-            portalToken={portalSession?.token || null}
-            onPortalSyncSuccess={refreshPortal}
+            isOffline={isOffline}
+            onPendingChanged={() => void refreshPending()}
           />
         )}
 
@@ -3088,8 +2487,6 @@ function SchoolAppContent() {
           settings={settings}
           banners={banners}
           notices={notices}
-          portalToken={portalSession?.token || null}
-          onPortalSyncSuccess={refreshPortal}
           onOpenSettings={() => setActiveTab('settings')}
         />
       )}
@@ -3111,8 +2508,6 @@ function SchoolAppContent() {
             messengerLogs={messengerLogs}
             messengerSettings={messengerSettings}
             serverCapabilities={serverCapabilities}
-            portalToken={portalSession?.token || null}
-            onPortalSyncSuccess={refreshPortal}
             centralBootstrap={messengerBootstrap}
             onRefreshCentralBootstrap={fetchCentralBootstrap}
             onCapabilitiesChange={setServerCapabilities}
@@ -3125,11 +2520,8 @@ function SchoolAppContent() {
             lang={lang}
             user={activeUser}
             settings={settings}
-            portalToken={portalSession?.token || null}
             initialSection={databaseSection}
-            onDataChanged={() => {
-              void refreshPortal();
-            }}
+            onDataChanged={() => {}}
           />
         )}
 
@@ -3141,8 +2533,8 @@ function SchoolAppContent() {
             settings={settings}
             books={libraryBooks}
             myStudents={students}
-            portalToken={portalSession?.token || null}
-            isCredentialSession={isCredentialSession}
+            isOffline={isOffline}
+            onPendingChanged={() => void refreshPending()}
             onOpenSettings={() => setActiveTab('settings')}
           />
         )}
@@ -3163,14 +2555,11 @@ function SchoolAppContent() {
           fees={fees}
           notices={notices}
           messages={messages}
-          portalToken={portalSession?.token || null}
-          serverVapidPublicKey={serverCapabilities.vapidPublicKey}
           isOffline={isOffline}
           onPendingChanged={() => void refreshPending()}
           onStartDailyEval={(subject, classSection, date) =>
             handleStartDailyEval(subject, classSection, date, true)
           }
-          onPortalMessageSent={refreshPortal}
           onOpenSettings={() => setActiveTab('settings')}
         />
       )}
@@ -3326,7 +2715,6 @@ function SchoolAppContent() {
       initialCategory={messengerInitialCategory}
       initialConversationId={messengerInitialConversationId}
       onRefresh={(silent) => fetchCentralBootstrap(Boolean(silent))}
-      getAuthHeaders={getCentralAuthHeaders}
     />
     </>
   );

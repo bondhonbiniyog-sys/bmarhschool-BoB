@@ -14,14 +14,13 @@ import {
   CheckCircle2,
 } from 'lucide-react';
 import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { createSecondaryFirebaseUser, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
 import {
-  formatWhatsappTemplate,
+  formatMessageTemplate,
   getAllConfiguredSubjects,
   isAnyChannelTemplateEnabled,
-  isWhatsappTemplateEnabled,
-} from '../../lib/whatsappTemplates';
+} from '../../lib/schoolTemplates';
 import {
   buildActorSenderProfile,
   buildInitialQueueState,
@@ -39,7 +38,7 @@ import { CloudinaryImageUpload } from '../CloudinaryImageUpload';
 import { StandardIdCard } from '../StandardIdCard';
 import { MessengerPushCard } from '../MessengerPushCard';
 import { downloadIdCardA4SheetPdf } from '../../lib/idCardPdf';
-import { isValidWhatsappPhone, pickValidPhone } from '../../lib/phone';
+import { isValidIntlPhone, pickValidPhone } from '../../lib/phone';
 import type {
   Language,
   QrToken,
@@ -59,9 +58,7 @@ interface TeachersViewProps {
   students?: StudentPrivateRecord[];
   qrTokens: QrToken[];
   messages: SchoolMessage[];
-  portalToken?: string | null;
   isOffline?: boolean;
-  onPortalSyncSuccess?: () => void | Promise<void>;
   onPendingChanged?: () => void | Promise<void>;
   onLocalTeachersChange?: React.Dispatch<React.SetStateAction<TeacherPrivateRecord[]>>;
   onLocalQrTokensChange?: React.Dispatch<React.SetStateAction<QrToken[]>>;
@@ -77,9 +74,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
   students = [],
   qrTokens,
   messages,
-  portalToken,
   isOffline = false,
-  onPortalSyncSuccess,
   onPendingChanged,
   onLocalTeachersChange,
   onLocalQrTokensChange,
@@ -103,7 +98,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
   // Message compose state
   const [msgSubject, setMsgSubject] = useState('');
   const [msgBody, setMsgBody] = useState('');
-  const [msgSendWa, setMsgSendWa] = useState(false);
+  const [msgSendAlert, setMsgSendAlert] = useState(true);
   const [msgStatus, setMsgStatus] = useState<string | null>(null);
 
   const [form, setForm] = useState({
@@ -258,11 +253,11 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
 
     const trimmedPortalId = form.portalUserId.trim().slice(0, 80);
     const trimmedPassword = form.portalPassword.trim();
-    if (form.roleType !== 'scanner' && !isValidWhatsappPhone(form.phone)) {
+    if (form.roleType !== 'scanner' && !isValidIntlPhone(form.phone)) {
       setFormError(
         lang === 'bn'
-          ? 'সঠিক মোবাইল / WhatsApp নম্বর দিন (যেমন: 017XXXXXXXX বা +88017XXXXXXXX)।'
-          : 'Please enter a valid full phone / WhatsApp number (e.g. 017XXXXXXXX).'
+          ? 'সঠিক মোবাইল নম্বর দিন (যেমন: 017XXXXXXXX বা +88017XXXXXXXX)।'
+          : 'Please enter a valid full phone number (e.g. 017XXXXXXXX).'
       );
       return;
     }
@@ -316,6 +311,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
         facebookProfileUrl: form.facebookProfileUrl.trim().slice(0, 300),
         assignedClasses,
         linkedStudentIds: linkedStudentsClean,
+        ownerUid: editing?.ownerUid || '',
         photoUrl: form.photoUrl.trim(),
         cloudinaryPublicId: form.cloudinaryPublicId.trim(),
         status: form.status,
@@ -349,45 +345,6 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
               active: true,
             }
           : undefined;
-
-      if (portalToken) {
-        const resp = await fetch('/api/portal/teachers', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({
-            docId: id,
-            payload: {
-              ...privatePayload,
-              createdBy: editing?.createdBy || user.uid,
-              createdAt: editing?.createdAt || new Date().toISOString(),
-              updatedAt: new Date().toISOString(),
-            },
-            qrToken: qrPayload,
-            portalCredential: trimmedPortalId
-              ? {
-                  userId: trimmedPortalId,
-                  password: trimmedPassword || undefined,
-                  role: portalRole,
-                  displayName: form.nameBn.trim() || form.nameEn.trim(),
-                  subject: form.subject.trim(),
-                  linkedStudentIds: linkedStudentsClean,
-                }
-              : undefined,
-          }),
-        });
-        const respJson = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
-        if (!resp.ok || !respJson.ok) {
-          setFormError(respJson.error || 'Failed to save staff/teacher record.');
-          setSaving(false);
-          return;
-        }
-        await onPortalSyncSuccess?.();
-        setShowModal(false);
-        return;
-      }
 
       // অফলাইন মোডে pending_ops কিউতে সংরক্ষণ ও লোকাল স্টেট আপডেট
       if (effectiveOffline) {
@@ -478,45 +435,24 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
         return;
       }
 
-      const prevLinks = JSON.stringify(editing?.linkedStudentIds || []);
-      const nextLinks = JSON.stringify(linkedStudentsClean);
-      const needsCredUpdate =
-        trimmedPortalId &&
-        (trimmedPassword.length >= 6 ||
-          trimmedPortalId !== editing?.portalUserId ||
-          portalRole !== (editing ? mapTeacherCategoryToUserRole(editing.roleType) : undefined) ||
-          prevLinks !== nextLinks);
-
-      if (needsCredUpdate) {
-        const idToken = await auth.currentUser?.getIdToken();
-        if (!idToken) {
-          setFormError(
-            lang === 'bn'
-              ? 'লগইন সেশন পাওয়া যায়নি; পুনরায় সাইন-ইন করুন।'
-              : 'Authentication session unavailable.'
+      let createdPortalAuth: { uid: string; email: string; userId: string } | null = null;
+      if (trimmedPortalId && trimmedPassword.length >= 6) {
+        try {
+          createdPortalAuth = await createSecondaryFirebaseUser(
+            trimmedPortalId,
+            trimmedPassword,
+            form.nameBn.trim() || form.nameEn.trim()
           );
-          setSaving(false);
-          return;
-        }
-        const credResp = await fetch('/api/admin/portal-credentials', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`,
-          },
-          body: JSON.stringify({
-            userId: trimmedPortalId,
-            password: trimmedPassword || undefined,
-            role: portalRole,
-            recordId: id,
-            displayName: form.nameBn.trim() || form.nameEn.trim(),
-            subject: form.subject.trim(),
-            linkedStudentIds: linkedStudentsClean,
-          }),
-        });
-        if (!credResp.ok) {
-          const errJson = (await credResp.json().catch(() => ({}))) as { error?: string };
-          setFormError(errJson.error || 'Failed to save portal credentials.');
+          privatePayload.ownerUid = createdPortalAuth.uid;
+          if (qrPayload) {
+            qrPayload.ownerUid = createdPortalAuth.uid;
+          }
+        } catch (authErr) {
+          setFormError(
+            authErr instanceof Error
+              ? authErr.message
+              : 'Failed to create Firebase Auth account for teacher/staff.'
+          );
           setSaving(false);
           return;
         }
@@ -588,6 +524,22 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
         createdAt: now,
       });
 
+      if (createdPortalAuth) {
+        batch.set(doc(db, 'users', createdPortalAuth.uid), {
+          uid: createdPortalAuth.uid,
+          userId: trimmedPortalId,
+          email: createdPortalAuth.email,
+          displayName: form.nameBn.trim() || form.nameEn.trim(),
+          role: portalRole,
+          accountStatus: 'active',
+          linkedTeacherId: id,
+          linkedStudentIds: linkedStudentsClean,
+          assignedClasses,
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+
       await batch.commit();
       setShowModal(false);
     } catch (err) {
@@ -640,7 +592,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
       active: true,
     };
 
-    if (effectiveOffline && !portalToken) {
+    if (effectiveOffline) {
       const oldActiveTokens = qrTokens.filter((q) => q.studentId === item.id && q.active);
       const secondaryWrites: SecondaryWriteSpec[] = [
         ...oldActiveTokens.map((oldToken) => ({
@@ -682,27 +634,6 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
     }
 
     try {
-      if (portalToken) {
-        const resp = await fetch('/api/portal/teachers', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({
-            docId: item.id,
-            payload: item,
-            deactivatePreviousQr: true,
-            qrToken: qrTokenPayload,
-          }),
-        });
-        if (!resp.ok) {
-          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errJson.error || 'Failed to regenerate QR token.');
-        }
-        await onPortalSyncSuccess?.();
-        return;
-      }
 
       const batch = writeBatch(db);
       const now = serverTimestamp();
@@ -746,47 +677,14 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
     setSaving(true);
     setMsgStatus(null);
     try {
-      if (portalToken) {
-        const resp = await fetch('/api/portal/messages', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({
-            recipientType: selectedTeacher.roleType,
-            recipientId: selectedTeacher.id,
-            recipientName: lang === 'bn' ? selectedTeacher.nameBn : selectedTeacher.nameEn,
-            recipientPhone: selectedTeacher.phone || '',
-            subject: msgSubject.trim().slice(0, 160),
-            body: msgBody.trim().slice(0, 1500),
-            sendWhatsapp: msgSendWa,
-          }),
-        });
-        const rJson = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
-        if (!resp.ok || !rJson.ok) {
-          setMsgStatus(rJson.error || 'Failed to send message.');
-          setSaving(false);
-          return;
-        }
-        await onPortalSyncSuccess?.();
-        setMsgSubject('');
-        setMsgBody('');
-        setMsgStatus(
-          lang === 'bn' ? 'বার্তা সফলভাবে পাঠানো হয়েছে।' : 'Message delivered successfully.'
-        );
-        return;
-      }
-
       const senderProfile = buildActorSenderProfile({
         user,
         teachers,
         lang,
       });
-      const waAllowed = isWhatsappTemplateEnabled('directMessageBn', settings);
       const anyAllowed = isAnyChannelTemplateEnabled('directMessageBn', settings);
       const directMsgFormatted =
-        formatWhatsappTemplate('directMessageBn', settings, {
+        formatMessageTemplate('directMessageBn', settings, {
           subject: msgSubject.trim(),
           body: msgBody.trim(),
           sender: senderProfile.senderName,
@@ -794,40 +692,12 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
           school: settings.nameBn,
         }) || `[${msgSubject.trim()}] ${msgBody.trim()} — ${senderProfile.senderName}`;
 
-      let waStatus: 'None' | 'Pending' | 'Sent' | 'Failed' =
-        msgSendWa && waAllowed ? 'Pending' : 'None';
-      let waErrReason = '';
-      if (msgSendWa && selectedTeacher.phone && waAllowed) {
-        const idToken = await auth.currentUser?.getIdToken().catch(() => null);
-        if (idToken) {
-          const waResp = await fetch('/api/whatsapp/dispatch', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${idToken}`,
-            },
-            body: JSON.stringify({
-              to: selectedTeacher.phone,
-              message: directMsgFormatted,
-            }),
-          });
-          if (waResp.ok) {
-            const waJson = (await waResp.json()) as {
-              status?: 'Pending' | 'Sent' | 'Failed';
-              errorReason?: string;
-            };
-            waStatus = waJson.status || 'Pending';
-            waErrReason = waJson.errorReason || '';
-          }
-        }
-      }
-
       let msStatus: 'None' | 'Pending' | 'Sent' | 'Failed' =
-        msgSendWa && anyAllowed && settings.messengerEnabled ? 'Pending' : 'None';
+        msgSendAlert && anyAllowed && settings.messengerEnabled ? 'Pending' : 'None';
       let psStatus: 'None' | 'Pending' | 'Sent' | 'Failed' =
-        msgSendWa && anyAllowed && settings.pushEnabled ? 'Pending' : 'None';
+        msgSendAlert && anyAllowed && settings.pushEnabled !== false ? 'Pending' : 'None';
 
-      if (msgSendWa && anyAllowed && (settings.messengerEnabled || settings.pushEnabled)) {
+      if (msgSendAlert && anyAllowed && (settings.messengerEnabled || settings.pushEnabled !== false)) {
         const mcRes = await dispatchMultiChannelNotification({
           settings,
           targetType: 'teacher',
@@ -836,12 +706,11 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
           recipientPhone: selectedTeacher.phone || '',
           titleBn: msgSubject.trim(),
           messageBn: directMsgFormatted,
-          skipWhatsapp: true,
         });
         if (settings.messengerEnabled) {
           msStatus = mcRes.messengerStatus || 'Failed';
         }
-        if (settings.pushEnabled) {
+        if (settings.pushEnabled !== false) {
           psStatus = mcRes.pushStatus || 'Failed';
         }
       }
@@ -862,29 +731,20 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
         recipientPhone: (selectedTeacher.phone || '').slice(0, 40),
         subject: msgSubject.trim().slice(0, 160),
         body: msgBody.trim().slice(0, 1500),
-        sendWhatsapp: msgSendWa,
-        whatsappStatus: waStatus,
         messengerStatus: msStatus,
         pushStatus: psStatus,
         read: false,
         createdAt: now,
       });
 
-      if (msgSendWa && anyAllowed) {
-        const qState = buildInitialQueueState(settings, {
-          allowWhatsapp: waAllowed,
-          hasPhone: Boolean(selectedTeacher.phone),
-        });
+      if (msgSendAlert && anyAllowed) {
+        const qState = buildInitialQueueState(settings);
         const overallStatus =
-          waAllowed && selectedTeacher.phone
-            ? waStatus === 'None'
-              ? 'Pending'
-              : waStatus
-            : msStatus === 'Sent' || psStatus === 'Sent'
-              ? 'Sent'
-              : msStatus === 'Failed' || psStatus === 'Failed'
-                ? 'Failed'
-                : qState.status;
+          msStatus === 'Sent' || psStatus === 'Sent'
+            ? 'Sent'
+            : msStatus === 'Failed' || psStatus === 'Failed'
+              ? 'Failed'
+              : qState.status;
 
         batch.set(doc(db, 'notification_queue', `notif_${msgId}`), {
           eventId: `notif_${msgId}`,
@@ -898,7 +758,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
           status: overallStatus,
           messengerStatus: msStatus,
           pushStatus: psStatus,
-          errorReason: waErrReason.slice(0, 300),
+          errorReason: '',
           ownerUid: (selectedTeacher.ownerUid || '').slice(0, 128),
           parentUid: '',
           createdBy: user.uid,
@@ -1199,7 +1059,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                         <Edit3 className="w-4 h-4" />
                       </button>
                     )}
-                    {isAdmin && !portalToken && (item.roleType !== 'super_admin' || isSuperAdmin) && (
+                    {isAdmin && (item.roleType !== 'super_admin' || isSuperAdmin) && (
                       <button
                         type="button"
                         onClick={() => void handleDelete(item)}
@@ -1396,7 +1256,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
               </div>
               <div>
                 <label className="block mb-1 font-medium">
-                  Phone / WhatsApp {form.roleType === 'scanner' ? (lang === 'bn' ? '(ঐচ্ছিক)' : '(Optional)') : ''}
+                  Phone Number {form.roleType === 'scanner' ? (lang === 'bn' ? '(ঐচ্ছিক)' : '(Optional)') : ''}
                 </label>
                 <input
                   required={form.roleType !== 'scanner'}
@@ -1752,12 +1612,11 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                     lang={lang}
                     settings={settings}
                     user={user}
-                    portalToken={portalToken}
                     teacherId={selectedTeacher.id}
                     personCode={selectedTeacher.teacherCode || selectedTeacher.portalUserId || selectedTeacher.id}
                     personName={selectedTeacher.nameEn || selectedTeacher.nameBn}
                     initialConnected={Boolean(selectedTeacher.messengerId)}
-                    onRefresh={onPortalSyncSuccess}
+                    onRefresh={onPendingChanged}
                     onOpenSettings={hasPermission(user, settings, 'settings_manage') ? onOpenSettings : undefined}
                   />
                 </div>
@@ -1822,13 +1681,13 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                     <label className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
                       <input
                         type="checkbox"
-                        checked={msgSendWa}
-                        onChange={(e) => setMsgSendWa(e.target.checked)}
+                        checked={msgSendAlert}
+                        onChange={(e) => setMsgSendAlert(e.target.checked)}
                       />
                       <span>
                         {lang === 'bn'
-                          ? 'WhatsApp / Messenger / Push-এ পাঠান'
-                          : 'Also dispatch via WhatsApp / Messenger / Push'}
+                          ? 'Messenger ও Push নোটিফিকেশনে পাঠান'
+                          : 'Also dispatch via Messenger & Push'}
                       </span>
                     </label>
                     <button

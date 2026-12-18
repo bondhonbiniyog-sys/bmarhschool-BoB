@@ -12,7 +12,6 @@ import {
   Trash2,
   Link2,
   MessageCircle,
-  ExternalLink,
   Send,
   X,
   Calendar,
@@ -26,7 +25,6 @@ import {
   Copy,
   MessageSquare,
   Activity,
-  Webhook,
   CheckCheck,
   Search,
   Lock,
@@ -34,19 +32,35 @@ import {
   UserCheck,
   UserX,
 } from 'lucide-react';
-import { deleteDoc, doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  query,
+  serverTimestamp,
+  writeBatch,
+} from 'firebase/firestore';
 import {
   activeFirebaseConfig,
   activeFirebaseSource,
   auth,
+  clearClientFirebaseConfig,
   createSecondaryFirebaseUser,
   db,
+  getClientFirebaseHistory,
   handleFirestoreError,
   isCustomFirebaseConfig,
   isFirebaseConfigured,
   normalizePortalIdentifierToEmail,
   OperationType,
+  reauthenticateCurrentUser,
+  rollbackClientFirebaseConfig,
+  saveClientFirebaseConfig,
   testFirebaseConfigConnection,
+  type ClientFirebaseConfigSnapshot,
   type FirebaseRuntimeConfig,
 } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
@@ -61,37 +75,28 @@ import {
 } from '../../lib/permissions';
 import { CloudinaryImageUpload } from '../CloudinaryImageUpload';
 import {
-  formatWhatsappNumber,
-  isValidWhatsappPhone,
-  normalizeWhatsappDigits,
-} from '../../lib/phone';
-import {
   CENTRAL_MESSAGE_TYPE_CATALOG,
+  DEFAULT_MESSAGE_TEMPLATES,
   DEFAULT_SCHOOL_CLASSES,
-  DEFAULT_WHATSAPP_TEMPLATES,
   getConfiguredSubjectsEntry,
   getDefaultNotificationPolicy,
   getSchoolClassOptions,
+  MESSAGE_TEMPLATE_META,
   STANDARD_SCHOOL_SUBJECTS,
-  WHATSAPP_TEMPLATE_META,
-} from '../../lib/whatsappTemplates';
+} from '../../lib/schoolTemplates';
 import { CentralNotificationAdminPanel } from './CentralNotificationAdminPanel';
 import {
   cleanMessengerPageUsername,
   dispatchMultiChannelNotification,
-  fetchMessengerApiStatus,
-  getActiveBearerToken,
-  linkGuardianMessengerMapping,
-  sendMessengerApiTestMessage,
-  testMessengerApiConnection,
+  linkGuardianMessengerInFirestore,
   type DeliveryChannelStatus,
-  type MessengerApiStatusResponse,
 } from '../../lib/notifications';
 import {
   type AuditLog,
   type CentralMessengerBootstrapResponse,
   type GuardianMessengerRecord,
   type Language,
+  type MessageTemplates,
   type MessengerLogItem,
   type MessengerSettingsDoc,
   type NotificationQueueItem,
@@ -102,7 +107,6 @@ import {
   type TeacherPrivateRecord,
   type UserAccount,
   type UserRole,
-  type WhatsAppTemplates,
 } from '../../types/school';
 
 function stripUndefinedDeep<T>(value: T): T {
@@ -126,43 +130,6 @@ function stripUndefinedDeep<T>(value: T): T {
   return value;
 }
 
-interface PortalCredentialSummary {
-  key: string;
-  userId: string;
-  role: UserRole;
-  recordId: string;
-  displayName?: string;
-  linkedStudentIds?: string[];
-  updatedAt?: string;
-}
-
-interface FirebaseConfigHistoryItem {
-  id: string;
-  projectId: string;
-  authDomain: string;
-  appId: string;
-  firestoreDatabaseId: string;
-  storageBucket?: string;
-  apiKeyMasked: string;
-  source: string;
-  savedAt: string;
-  savedBy: string;
-  reason: string;
-}
-
-interface ServerConfigAuditEntry {
-  id: string;
-  action: string;
-  module: string;
-  summary: string;
-  actorUid?: string;
-  actorEmail?: string;
-  previousProjectId?: string;
-  newProjectId?: string;
-  source?: string;
-  createdAt: string;
-}
-
 interface SettingsAndLogsViewProps {
   lang: Language;
   user: UserAccount;
@@ -180,45 +147,37 @@ interface SettingsAndLogsViewProps {
     cloudinarySignedReady: boolean;
     cloudinaryUnsignedReady?: boolean;
     cloudinaryStatus?: 'connected' | 'not_configured' | 'configuration_error';
-    whatsappReady: boolean;
     messengerReady?: boolean;
     pushReady?: boolean;
     vapidPublicKey?: string;
     firebasePushConfig?: SchoolSettings['pushConfig'];
     firebaseConfigured?: boolean;
     firebaseSource?: 'ui_override' | 'env' | 'setup_required';
-    kvBound?: boolean;
     superAdminConfigured?: boolean;
     envSources?: {
       firebase?: boolean;
       cloudinary?: boolean;
       push?: boolean;
-      whatsapp?: boolean;
       messenger?: boolean;
     };
   };
-  portalToken?: string | null;
-  onPortalSyncSuccess?: () => void | Promise<void>;
   centralBootstrap?: CentralMessengerBootstrapResponse | null;
   onRefreshCentralBootstrap?: () => Promise<void>;
   onCapabilitiesChange?: (caps: {
     cloudinarySignedReady: boolean;
     cloudinaryUnsignedReady?: boolean;
     cloudinaryStatus?: 'connected' | 'not_configured' | 'configuration_error';
-    whatsappReady: boolean;
     messengerReady?: boolean;
     pushReady?: boolean;
     vapidPublicKey?: string;
     firebasePushConfig?: SchoolSettings['pushConfig'];
     firebaseConfigured?: boolean;
     firebaseSource?: 'ui_override' | 'env' | 'setup_required';
-    kvBound?: boolean;
     superAdminConfigured?: boolean;
     envSources?: {
       firebase?: boolean;
       cloudinary?: boolean;
       push?: boolean;
-      whatsapp?: boolean;
       messenger?: boolean;
     };
   }) => void;
@@ -238,40 +197,26 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
   messengerLogs = [],
   messengerSettings = null,
   serverCapabilities,
-  portalToken,
-  onPortalSyncSuccess,
   centralBootstrap = null,
   onRefreshCentralBootstrap,
   onCapabilitiesChange,
 }) => {
   const t = useT(lang);
-  const isPrimarySuperAdminUser = Boolean(user.isPrimarySuperAdmin);
   const isSuperAdmin = user.role === 'super_admin';
-  const canManageSystem = isPrimarySuperAdminUser;
+  const isPrimarySuperAdminUser = Boolean(user.isPrimarySuperAdmin || isSuperAdmin);
+  const canManageSystem = isPrimarySuperAdminUser || isSuperAdmin;
   const canManageSettings = canManageSystem || hasPermission(user, settings, 'settings_manage');
   const isAdmin = isSuperAdmin || user.role === 'school_admin' || user.role === 'head_teacher';
-  const canMutateUsers = !portalToken && (isPrimarySuperAdminUser || user.role === 'super_admin' || user.role === 'school_admin');
-  const [confirmClearWhatsapp, setConfirmClearWhatsapp] = useState(false);
+  const canMutateUsers = isPrimarySuperAdminUser || isSuperAdmin || user.role === 'school_admin';
+  const [confirmClearQueue, setConfirmClearQueue] = useState(false);
   const [confirmClearAudit, setConfirmClearAudit] = useState(false);
   const [confirmDeleteUserUid, setConfirmDeleteUserUid] = useState<string | null>(null);
-  const [waComposeItem, setWaComposeItem] = useState<NotificationQueueItem | null>(null);
-  const [waComposePhone, setWaComposePhone] = useState('');
-  const [waComposeMsg, setWaComposeMsg] = useState('');
-  const [waSending, setWaSending] = useState(false);
-  const [waFeedback, setWaFeedback] = useState<{ ok: boolean; text: string } | null>(null);
-  const [queueChannelFilter, setQueueChannelFilter] = useState<'all' | 'whatsapp' | 'messenger' | 'push'>('all');
+  const [queueChannelFilter, setQueueChannelFilter] = useState<'all' | 'messenger' | 'push'>('all');
   const [queueStatusFilter, setQueueStatusFilter] = useState<'all' | 'Sent' | 'Pending' | 'Failed'>('all');
   const [retryingQueueId, setRetryingQueueId] = useState<string | null>(null);
-  const [portalCreds, setPortalCreds] = useState<PortalCredentialSummary[]>([]);
-  const [portalCredsLoading, setPortalCredsLoading] = useState(false);
   const [syncedUsers, setSyncedUsers] = useState<UserAccount[]>([]);
   const [userSyncLoading, setUserSyncLoading] = useState(false);
-  const [authSyncMeta, setAuthSyncMeta] = useState<{
-    authSyncAvailable: boolean;
-    totalAuthUsers: number;
-    syncedCount: number;
-    lastSyncedAt?: string;
-  } | null>(null);
+  const [userSyncTime, setUserSyncTime] = useState<string>('');
   const [userSearch, setUserSearch] = useState('');
   const [userRoleFilter, setUserRoleFilter] = useState<'all' | UserRole>('all');
   const [userLinkFilter, setUserLinkFilter] = useState<
@@ -297,17 +242,17 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
   } | null>(null);
 
   const [subTab, setSubTab] = useState<
-    'general' | 'integrations' | 'firebase' | 'whatsapp' | 'messenger' | 'centralMessenger' | 'roles' | 'audit'
+    'general' | 'integrations' | 'firebase' | 'messageQueue' | 'messenger' | 'centralMessenger' | 'roles' | 'audit'
   >('general');
   const [form, setForm] = useState<SchoolSettings>({
     ...settings,
     weeklyHolidays: settings.weeklyHolidays ?? [5],
     holidayDates: settings.holidayDates ?? [],
-    whatsappTemplates: {
-      ...DEFAULT_WHATSAPP_TEMPLATES,
-      ...(settings.whatsappTemplates || {}),
+    messageTemplates: {
+      ...DEFAULT_MESSAGE_TEMPLATES,
+      ...(settings.messageTemplates || {}),
     },
-    whatsappTemplatesDisabled: settings.whatsappTemplatesDisabled || {},
+    messageTemplatesDisabled: settings.messageTemplatesDisabled || {},
     messengerEnabled: Boolean(settings.messengerEnabled),
     pushEnabled: Boolean(settings.pushEnabled),
     messengerPageUsername: settings.messengerPageUsername || '',
@@ -346,22 +291,9 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     ok: boolean;
     text: string;
   } | null>(null);
-  const [webhookCopied, setWebhookCopied] = useState(false);
+  const [messengerLinkCopied, setMessengerLinkCopied] = useState(false);
 
-  // Facebook Messenger API & Logs state
-  const [messengerApiStatus, setMessengerApiStatus] = useState<MessengerApiStatusResponse | null>(null);
-  const [messengerApiLoading, setMessengerApiLoading] = useState(false);
-  const [messengerConnBusy, setMessengerConnBusy] = useState(false);
-  const [messengerConnResult, setMessengerConnResult] = useState<{ ok: boolean; text: string } | null>(null);
-  const [messengerTestPsid, setMessengerTestPsid] = useState('');
-  const [messengerTestText, setMessengerTestText] = useState(
-    'আসসালামু আলাইকুম! এটি স্কুল ম্যানেজমেন্ট সফটওয়্যার থেকে একটি টেস্ট Messenger বার্তা।'
-  );
-  const [messengerTestTag, setMessengerTestTag] = useState('');
-  const [messengerTestSending, setMessengerTestSending] = useState(false);
-  const [messengerTestResult, setMessengerTestResult] = useState<{ ok: boolean; text: string } | null>(null);
-  const [serverMessengerLogs, setServerMessengerLogs] = useState<MessengerLogItem[]>([]);
-  const [serverMessengerMappings, setServerMessengerMappings] = useState<GuardianMessengerRecord[]>([]);
+  // Facebook Messenger Logs & Mapping state (Firestore-backed)
   const [messengerHistoryFilter, setMessengerHistoryFilter] = useState<'all' | 'Sent' | 'Failed' | 'Pending' | 'inbound'>('all');
   const [messengerHistorySearch, setMessengerHistorySearch] = useState('');
   const [linkPsid, setLinkPsid] = useState('');
@@ -370,63 +302,22 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
   const [linkConsent, setLinkConsent] = useState(true);
   const [linkBusy, setLinkBusy] = useState(false);
   const [linkFeedback, setLinkFeedback] = useState<{ ok: boolean; text: string } | null>(null);
-  const [webhookCheckBusy, setWebhookCheckBusy] = useState(false);
-  const [webhookCheckMsg, setWebhookCheckMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
-  // Super Admin Server Integrations State
-  const [integrationsLoading, setIntegrationsLoading] = useState(false);
-  const [showCloudinarySecret, setShowCloudinarySecret] = useState(false);
-  const [showWhatsappToken, setShowWhatsappToken] = useState(false);
-  const [showMessengerToken, setShowMessengerToken] = useState(false);
-  const [showMessengerAppSecret, setShowMessengerAppSecret] = useState(false);
-  const [showVapidPrivate, setShowVapidPrivate] = useState(false);
-  const [showFcmKey, setShowFcmKey] = useState(false);
+  // Client-side Integration Form (Cloudinary + FCM Push)
   const [integForm, setIntegForm] = useState({
     cloudinaryCloudName: settings.cloudinaryCloudName || '',
-    cloudinaryApiKey: '',
-    cloudinaryApiSecret: '',
-    viteCloudinaryCloudName: settings.cloudinaryCloudName || '',
     cloudinaryUploadPreset: settings.cloudinaryUploadPreset || '',
-    whatsappCloudToken: '',
-    whatsappPhoneNumberId: '',
-    hasCloudinaryApiSecret: false,
-    cloudinaryApiSecretMasked: '',
-    hasWhatsappCloudToken: false,
-    whatsappCloudTokenMasked: '',
-    messengerPageId: '',
-    messengerPageAccessToken: '',
-    hasMessengerPageAccessToken: false,
-    messengerPageAccessTokenMasked: '',
-    messengerAppSecret: '',
-    hasMessengerAppSecret: false,
-    messengerAppSecretMasked: '',
-    messengerVerifyToken: '',
-    vapidPublicKey: '',
-    vapidPrivateKey: '',
-    hasVapidPrivateKey: false,
-    vapidPrivateKeyMasked: '',
-    fcmServerKey: '',
-    hasFcmServerKey: false,
-    fcmServerKeyMasked: '',
   });
   const [cloudinaryStatus, setCloudinaryStatus] = useState<'connected' | 'not_configured' | 'configuration_error'>(
-    serverCapabilities.cloudinaryStatus || 'not_configured'
+    serverCapabilities.cloudinaryStatus ||
+      (settings.cloudinaryCloudName && settings.cloudinaryUploadPreset ? 'connected' : 'not_configured')
   );
-  const [cloudinaryApiSecretSource, setCloudinaryApiSecretSource] = useState<'cloudflare_secret' | 'kv_encrypted' | 'unset'>('unset');
   const [cloudinaryTesting, setCloudinaryTesting] = useState(false);
   const [cloudinaryTestResult, setCloudinaryTestResult] = useState<{
     ok: boolean;
     status: string;
     mode?: string;
     message: string;
-  } | null>(null);
-  const [cloudflareEnvInfo, setCloudflareEnvInfo] = useState<{
-    kvBound: boolean;
-    superAdminConfigured: boolean;
-    hasConfigEncryptionKey: boolean;
-    vars: Record<string, boolean>;
-    secrets: Record<string, boolean>;
-    bindings: Record<string, boolean>;
   } | null>(null);
 
   // Super Admin Firebase Config State
@@ -439,18 +330,9 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     ok: boolean;
     message: string;
   } | null>(null);
-  const [fbAdminLoading, setFbAdminLoading] = useState(false);
-  const [fbAdminMeta, setFbAdminMeta] = useState<{
-    envConfigured: boolean;
-    envProjectId: string;
-    envFirestoreDatabaseId: string;
-    kvBound: boolean;
-    hasConfigEncryptionKey: boolean;
-    hasServiceAccount: boolean;
-    activeMaskedApiKey: string;
-  } | null>(null);
-  const [fbHistory, setFbHistory] = useState<FirebaseConfigHistoryItem[]>([]);
-  const [serverConfigAuditLogs, setServerConfigAuditLogs] = useState<ServerConfigAuditEntry[]>([]);
+  const [fbHistory, setFbHistory] = useState<ClientFirebaseConfigSnapshot[]>(() =>
+    getClientFirebaseHistory()
+  );
   const [cfJsonCopied, setCfJsonCopied] = useState(false);
 
   // Super Admin Password Re-Verification Modal State
@@ -471,11 +353,11 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
       ...settings,
       weeklyHolidays: settings.weeklyHolidays ?? [5],
       holidayDates: settings.holidayDates ?? [],
-      whatsappTemplates: {
-        ...DEFAULT_WHATSAPP_TEMPLATES,
-        ...(settings.whatsappTemplates || {}),
+      messageTemplates: {
+        ...DEFAULT_MESSAGE_TEMPLATES,
+        ...(settings.messageTemplates || {}),
       },
-      whatsappTemplatesDisabled: settings.whatsappTemplatesDisabled || {},
+      messageTemplatesDisabled: settings.messageTemplatesDisabled || {},
       messengerEnabled: Boolean(settings.messengerEnabled),
       pushEnabled: Boolean(settings.pushEnabled),
       messengerPageUsername: settings.messengerPageUsername || '',
@@ -493,259 +375,37 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
       rolePermissions: settings.rolePermissions || {},
       userPermissionOverrides: settings.userPermissionOverrides || {},
     });
+    setIntegForm({
+      cloudinaryCloudName: settings.cloudinaryCloudName || '',
+      cloudinaryUploadPreset: settings.cloudinaryUploadPreset || '',
+    });
   }, [settings]);
 
-  const getActorToken = async (): Promise<string | null> => {
-    if (portalToken) return portalToken;
-    return auth?.currentUser?.getIdToken().catch(() => null) || null;
-  };
-
   useEffect(() => {
-    if (!canManageSystem || (subTab !== 'integrations' && subTab !== 'firebase')) return;
-    let cancelled = false;
-
-    const loadIntegrations = async () => {
-      setIntegrationsLoading(true);
-      try {
-        const token = portalToken || (await auth?.currentUser?.getIdToken().catch(() => null));
-        if (!token) return;
-        const resp = await fetch('/api/admin/integrations', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (!resp.ok || cancelled) return;
-        const data = (await resp.json()) as {
-          cloudinaryCloudName: string;
-          cloudinaryApiKey: string;
-          hasCloudinaryApiSecret: boolean;
-          cloudinaryApiSecretMasked: string;
-          cloudinaryApiSecretSource?: 'cloudflare_secret' | 'kv_encrypted' | 'unset';
-          cloudinarySignedReady?: boolean;
-          cloudinaryUnsignedReady?: boolean;
-          cloudinaryStatus?: 'connected' | 'not_configured' | 'configuration_error';
-          viteCloudinaryCloudName: string;
-          cloudinaryUploadPreset: string;
-          hasWhatsappCloudToken: boolean;
-          whatsappCloudTokenMasked: string;
-          whatsappPhoneNumberId: string;
-          messengerPageId?: string;
-          hasMessengerPageAccessToken?: boolean;
-          messengerPageAccessTokenMasked?: string;
-          hasMessengerAppSecret?: boolean;
-          messengerAppSecretMasked?: string;
-          messengerVerifyToken?: string;
-          vapidPublicKey?: string;
-          hasVapidPrivateKey?: boolean;
-          vapidPrivateKeyMasked?: string;
-          hasFcmServerKey?: boolean;
-          fcmServerKeyMasked?: string;
-          kvBound?: boolean;
-          superAdminConfigured?: boolean;
-          hasConfigEncryptionKey?: boolean;
-          cloudflareChecklist?: {
-            vars?: Record<string, boolean>;
-            secrets?: Record<string, boolean>;
-            bindings?: Record<string, boolean>;
-          };
-          envSources?: {
-            firebase?: boolean;
-            cloudinary?: boolean;
-            push?: boolean;
-            whatsapp?: boolean;
-            messenger?: boolean;
-          };
-        };
-        if (cancelled) return;
-        if (data.cloudinaryStatus) setCloudinaryStatus(data.cloudinaryStatus);
-        if (data.cloudinaryApiSecretSource) setCloudinaryApiSecretSource(data.cloudinaryApiSecretSource);
-        if (data.cloudflareChecklist) {
-          setCloudflareEnvInfo({
-            kvBound: Boolean(data.kvBound),
-            superAdminConfigured: Boolean(data.superAdminConfigured),
-            hasConfigEncryptionKey: Boolean(data.hasConfigEncryptionKey),
-            vars: data.cloudflareChecklist.vars || {},
-            secrets: data.cloudflareChecklist.secrets || {},
-            bindings: data.cloudflareChecklist.bindings || {},
-          });
-        }
-        onCapabilitiesChange?.({
-          ...serverCapabilities,
-          cloudinarySignedReady: data.cloudinarySignedReady ?? serverCapabilities.cloudinarySignedReady,
-          cloudinaryUnsignedReady: data.cloudinaryUnsignedReady ?? serverCapabilities.cloudinaryUnsignedReady,
-          cloudinaryStatus: data.cloudinaryStatus ?? serverCapabilities.cloudinaryStatus,
-          kvBound: data.kvBound ?? serverCapabilities.kvBound,
-          superAdminConfigured: data.superAdminConfigured ?? serverCapabilities.superAdminConfigured,
-          envSources: data.envSources || serverCapabilities.envSources,
-        });
-        setIntegForm((prev) => ({
-          ...prev,
-          cloudinaryCloudName: data.cloudinaryCloudName || '',
-          cloudinaryApiKey: data.cloudinaryApiKey || '',
-          cloudinaryApiSecret: '',
-          viteCloudinaryCloudName: data.viteCloudinaryCloudName || '',
-          cloudinaryUploadPreset: data.cloudinaryUploadPreset || '',
-          whatsappCloudToken: '',
-          whatsappPhoneNumberId: data.whatsappPhoneNumberId || '',
-          hasCloudinaryApiSecret: data.hasCloudinaryApiSecret,
-          cloudinaryApiSecretMasked: data.cloudinaryApiSecretMasked,
-          hasWhatsappCloudToken: data.hasWhatsappCloudToken,
-          whatsappCloudTokenMasked: data.whatsappCloudTokenMasked,
-          messengerPageId: data.messengerPageId || '',
-          messengerPageAccessToken: '',
-          hasMessengerPageAccessToken: Boolean(data.hasMessengerPageAccessToken),
-          messengerPageAccessTokenMasked: data.messengerPageAccessTokenMasked || '',
-          messengerAppSecret: '',
-          hasMessengerAppSecret: Boolean(data.hasMessengerAppSecret),
-          messengerAppSecretMasked: data.messengerAppSecretMasked || '',
-          messengerVerifyToken: data.messengerVerifyToken || '',
-          vapidPublicKey: data.vapidPublicKey || '',
-          vapidPrivateKey: '',
-          hasVapidPrivateKey: Boolean(data.hasVapidPrivateKey),
-          vapidPrivateKeyMasked: data.vapidPrivateKeyMasked || '',
-          fcmServerKey: '',
-          hasFcmServerKey: Boolean(data.hasFcmServerKey),
-          fcmServerKeyMasked: data.fcmServerKeyMasked || '',
-        }));
-      } catch {
-        // ignore network error
-      } finally {
-        if (!cancelled) setIntegrationsLoading(false);
-      }
-    };
-
-    void loadIntegrations();
-    return () => {
-      cancelled = true;
-    };
-  }, [canManageSystem, subTab, portalToken]);
-
-  useEffect(() => {
-    if (!canManageSystem || (subTab !== 'firebase' && subTab !== 'audit')) return;
-    let cancelled = false;
-
-    const loadFirebaseAdminMeta = async () => {
-      setFbAdminLoading(true);
-      try {
-        const token = portalToken || (await auth?.currentUser?.getIdToken().catch(() => null));
-        if (!token) return;
-        const resp = await fetch('/api/admin/firebase-config', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (!resp.ok || cancelled) return;
-        const data = (await resp.json()) as {
-          ok?: boolean;
-          envConfigured?: boolean;
-          envProjectId?: string;
-          envFirestoreDatabaseId?: string;
-          kvBound?: boolean;
-          hasConfigEncryptionKey?: boolean;
-          hasServiceAccount?: boolean;
-          activeMaskedApiKey?: string;
-          history?: FirebaseConfigHistoryItem[];
-          auditLogs?: ServerConfigAuditEntry[];
-        };
-        if (cancelled) return;
-        setFbAdminMeta({
-          envConfigured: Boolean(data.envConfigured),
-          envProjectId: data.envProjectId || '',
-          envFirestoreDatabaseId: data.envFirestoreDatabaseId || '(default)',
-          kvBound: Boolean(data.kvBound),
-          hasConfigEncryptionKey: Boolean(data.hasConfigEncryptionKey),
-          hasServiceAccount: Boolean(data.hasServiceAccount),
-          activeMaskedApiKey: data.activeMaskedApiKey || '',
-        });
-        if (Array.isArray(data.history)) setFbHistory(data.history);
-        if (Array.isArray(data.auditLogs)) setServerConfigAuditLogs(data.auditLogs);
-      } catch {
-        // ignore network error
-      } finally {
-        if (!cancelled) setFbAdminLoading(false);
-      }
-    };
-
-    void loadFirebaseAdminMeta();
-    return () => {
-      cancelled = true;
-    };
-  }, [canManageSystem, subTab, portalToken]);
-
-  const loadMessengerDashboard = async () => {
-    setMessengerApiLoading(true);
-    try {
-      const bearer = await getActiveBearerToken(portalToken);
-      const [statusData, histResp, mapResp] = await Promise.all([
-        fetchMessengerApiStatus(portalToken),
-        bearer
-          ? fetch('/api/messenger/history', { headers: { Authorization: `Bearer ${bearer}` } })
-              .then((r) => (r.ok ? r.json() : null))
-              .catch(() => null)
-          : Promise.resolve(null),
-        bearer
-          ? fetch('/api/messenger/mappings', { headers: { Authorization: `Bearer ${bearer}` } })
-              .then((r) => (r.ok ? r.json() : null))
-              .catch(() => null)
-          : Promise.resolve(null),
-      ]);
-      if (statusData) setMessengerApiStatus(statusData);
-      if (histResp && Array.isArray((histResp as { logs?: MessengerLogItem[] }).logs)) {
-        setServerMessengerLogs((histResp as { logs: MessengerLogItem[] }).logs);
-      }
-      if (mapResp && Array.isArray((mapResp as { mappings?: GuardianMessengerRecord[] }).mappings)) {
-        setServerMessengerMappings((mapResp as { mappings: GuardianMessengerRecord[] }).mappings);
-      }
-    } finally {
-      setMessengerApiLoading(false);
+    if (subTab === 'firebase') {
+      setFbHistory(getClientFirebaseHistory());
     }
-  };
-
-  useEffect(() => {
-    if (subTab !== 'messenger' || !canManageSettings) return;
-    void loadMessengerDashboard();
-  }, [subTab, canManageSettings, portalToken]);
+  }, [subTab]);
 
   const syncUsersDirectory = async (manual = false) => {
-    if (portalToken) return;
+    if (!isFirebaseConfigured || !db) return;
     setUserSyncLoading(true);
     try {
-      const token = await auth?.currentUser?.getIdToken().catch(() => null);
-      if (!token) return;
-      const resp = await fetch('/api/admin/users', {
-        method: manual ? 'POST' : 'GET',
-        headers: manual
-          ? {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-            }
-          : { Authorization: `Bearer ${token}` },
-        ...(manual ? { body: JSON.stringify({ action: 'sync' }) } : {}),
-      });
-      if (!resp.ok) return;
-      const data = (await resp.json()) as {
-        ok?: boolean;
-        authSyncAvailable?: boolean;
-        totalAuthUsers?: number;
-        syncedCount?: number;
-        users?: UserAccount[];
-      };
-      if (Array.isArray(data.users)) {
-        setSyncedUsers(data.users);
-      }
-      setAuthSyncMeta({
-        authSyncAvailable: Boolean(data.authSyncAvailable),
-        totalAuthUsers: Number(data.totalAuthUsers || 0),
-        syncedCount: Number(data.syncedCount || 0),
-        lastSyncedAt: new Date().toLocaleTimeString(),
-      });
+      const snap = await getDocs(query(collection(db, 'users'), limit(500)));
+      const users = snap.docs.map((d) => ({ uid: d.id, ...(d.data() as Omit<UserAccount, 'uid'>) }) as UserAccount);
+      setSyncedUsers(users);
+      setUserSyncTime(new Date().toLocaleTimeString());
       if (manual) {
         setStatusMessage({
           ok: true,
           text:
             lang === 'bn'
-              ? `ব্যবহারকারী তালিকা সিঙ্ক সম্পন্ন হয়েছে (${data.users?.length || 0} জন)।`
-              : `User directory synced (${data.users?.length || 0} users).`,
+              ? `Firestore থেকে ব্যবহারকারী তালিকা সিঙ্ক সম্পন্ন হয়েছে (${users.length} জন)।`
+              : `User directory synced from Firestore (${users.length} users).`,
         });
       }
     } catch {
-      // ignore transient network error
+      // ignore transient Firestore error
     } finally {
       setUserSyncLoading(false);
     }
@@ -753,40 +413,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
 
   useEffect(() => {
     if (subTab !== 'roles') return;
-    let cancelled = false;
-    const loadPortalCreds = async () => {
-      setPortalCredsLoading(true);
-      try {
-        const token = portalToken || (await auth.currentUser?.getIdToken().catch(() => null));
-        if (!token) return;
-        const resp = await fetch('/api/admin/portal-credentials', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (!resp.ok || cancelled) return;
-        const data = (await resp.json()) as { credentials?: PortalCredentialSummary[] };
-        if (!cancelled && Array.isArray(data.credentials)) {
-          setPortalCreds(data.credentials);
-        }
-      } catch {
-        // ignore network error
-      } finally {
-        if (!cancelled) setPortalCredsLoading(false);
-      }
-    };
-    void loadPortalCreds();
-    if (!portalToken) {
-      void syncUsersDirectory(false);
-    }
-    const timer = window.setInterval(() => {
-      if (!portalToken && !cancelled) {
-        void syncUsersDirectory(false);
-      }
-    }, 30000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [subTab, portalToken]);
+    void syncUsersDirectory(false);
+  }, [subTab]);
 
   const buildSettingsPayload = (overridePermissions?: {
     rolePermissions?: Partial<Record<UserRole, string[]>>;
@@ -827,7 +455,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         .slice(0, 150),
       cloudinaryCloudName: (form.cloudinaryCloudName || '').trim(),
       cloudinaryUploadPreset: (form.cloudinaryUploadPreset || '').trim(),
-      whatsappEnabled: Boolean(form.whatsappEnabled),
       messengerEnabled: Boolean(form.messengerEnabled),
       pushEnabled: Boolean(form.pushEnabled),
       messengerPageUsername: (form.messengerPageUsername || '').trim().slice(0, 160),
@@ -841,24 +468,22 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         messagingSenderId: (form.pushConfig?.messagingSenderId || '').trim().slice(0, 120),
         appId: (form.pushConfig?.appId || '').trim().slice(0, 200),
       },
-      headTeacherPhone: (form.headTeacherPhone || '').trim().slice(0, 40),
-      staffAlertPhones: (form.staffAlertPhones || '').trim().slice(0, 300),
-      whatsappTemplates: {
-        studentEntryBn: (form.whatsappTemplates?.studentEntryBn ?? DEFAULT_WHATSAPP_TEMPLATES.studentEntryBn).trim().slice(0, 600),
-        studentExitBn: (form.whatsappTemplates?.studentExitBn ?? DEFAULT_WHATSAPP_TEMPLATES.studentExitBn).trim().slice(0, 600),
-        staffScanBn: (form.whatsappTemplates?.staffScanBn ?? DEFAULT_WHATSAPP_TEMPLATES.staffScanBn).trim().slice(0, 600),
-        homeworkIncompleteBn: (form.whatsappTemplates?.homeworkIncompleteBn ?? DEFAULT_WHATSAPP_TEMPLATES.homeworkIncompleteBn).trim().slice(0, 600),
-        classAbsentGuardianBn: (form.whatsappTemplates?.classAbsentGuardianBn ?? DEFAULT_WHATSAPP_TEMPLATES.classAbsentGuardianBn).trim().slice(0, 600),
-        classAbsentHeadBn: (form.whatsappTemplates?.classAbsentHeadBn ?? DEFAULT_WHATSAPP_TEMPLATES.classAbsentHeadBn).trim().slice(0, 600),
-        examResultBn: (form.whatsappTemplates?.examResultBn ?? DEFAULT_WHATSAPP_TEMPLATES.examResultBn).trim().slice(0, 600),
-        feeUpdateBn: (form.whatsappTemplates?.feeUpdateBn ?? DEFAULT_WHATSAPP_TEMPLATES.feeUpdateBn).trim().slice(0, 600),
-        noticeAlertBn: (form.whatsappTemplates?.noticeAlertBn ?? DEFAULT_WHATSAPP_TEMPLATES.noticeAlertBn).trim().slice(0, 600),
-        directMessageBn: (form.whatsappTemplates?.directMessageBn ?? DEFAULT_WHATSAPP_TEMPLATES.directMessageBn).trim().slice(0, 600),
+      messageTemplates: {
+        studentEntryBn: (form.messageTemplates?.studentEntryBn ?? DEFAULT_MESSAGE_TEMPLATES.studentEntryBn).trim().slice(0, 600),
+        studentExitBn: (form.messageTemplates?.studentExitBn ?? DEFAULT_MESSAGE_TEMPLATES.studentExitBn).trim().slice(0, 600),
+        staffScanBn: (form.messageTemplates?.staffScanBn ?? DEFAULT_MESSAGE_TEMPLATES.staffScanBn).trim().slice(0, 600),
+        homeworkIncompleteBn: (form.messageTemplates?.homeworkIncompleteBn ?? DEFAULT_MESSAGE_TEMPLATES.homeworkIncompleteBn).trim().slice(0, 600),
+        classAbsentGuardianBn: (form.messageTemplates?.classAbsentGuardianBn ?? DEFAULT_MESSAGE_TEMPLATES.classAbsentGuardianBn).trim().slice(0, 600),
+        classAbsentHeadBn: (form.messageTemplates?.classAbsentHeadBn ?? DEFAULT_MESSAGE_TEMPLATES.classAbsentHeadBn).trim().slice(0, 600),
+        examResultBn: (form.messageTemplates?.examResultBn ?? DEFAULT_MESSAGE_TEMPLATES.examResultBn).trim().slice(0, 600),
+        feeUpdateBn: (form.messageTemplates?.feeUpdateBn ?? DEFAULT_MESSAGE_TEMPLATES.feeUpdateBn).trim().slice(0, 600),
+        noticeAlertBn: (form.messageTemplates?.noticeAlertBn ?? DEFAULT_MESSAGE_TEMPLATES.noticeAlertBn).trim().slice(0, 600),
+        directMessageBn: (form.messageTemplates?.directMessageBn ?? DEFAULT_MESSAGE_TEMPLATES.directMessageBn).trim().slice(0, 600),
       },
-      whatsappTemplatesDisabled: WHATSAPP_TEMPLATE_META.reduce<
-        Partial<Record<keyof WhatsAppTemplates, boolean>>
+      messageTemplatesDisabled: MESSAGE_TEMPLATE_META.reduce<
+        Partial<Record<keyof MessageTemplates, boolean>>
       >((acc, meta) => {
-        if (form.whatsappTemplatesDisabled?.[meta.key]) {
+        if (form.messageTemplatesDisabled?.[meta.key]) {
           acc[meta.key] = true;
         }
         return acc;
@@ -892,72 +517,50 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
   };
 
   const handleSaveCentralPolicy = async (nextPolicy: SchoolNotificationPolicy) => {
-    const nextWhatsappTemplates: WhatsAppTemplates = { ...(form.whatsappTemplates || {}) };
-    const nextDisabled: Partial<Record<keyof WhatsAppTemplates, boolean>> = {
-      ...(form.whatsappTemplatesDisabled || {}),
+    const nextMessageTemplates: MessageTemplates = { ...(form.messageTemplates || {}) };
+    const nextDisabled: Partial<Record<keyof MessageTemplates, boolean>> = {
+      ...(form.messageTemplatesDisabled || {}),
     };
     for (const meta of CENTRAL_MESSAGE_TYPE_CATALOG) {
-      if (!meta.legacyWhatsappKey) continue;
+      if (!meta.legacyTemplateKey) continue;
       const cfg = nextPolicy.messageTypes?.[meta.key];
       if (cfg) {
         if (cfg.templateBn && cfg.templateBn.trim()) {
-          nextWhatsappTemplates[meta.legacyWhatsappKey] = cfg.templateBn.trim();
+          nextMessageTemplates[meta.legacyTemplateKey] = cfg.templateBn.trim();
         }
-        nextDisabled[meta.legacyWhatsappKey] = cfg.enabled === false;
+        nextDisabled[meta.legacyTemplateKey] = cfg.enabled === false;
       }
     }
     setForm((prev) => ({
       ...prev,
       notificationPolicy: nextPolicy,
-      whatsappTemplates: nextWhatsappTemplates,
-      whatsappTemplatesDisabled: nextDisabled,
+      messageTemplates: nextMessageTemplates,
+      messageTemplatesDisabled: nextDisabled,
     }));
     const payload = {
       ...buildSettingsPayload(),
-      whatsappTemplates: nextWhatsappTemplates,
-      whatsappTemplatesDisabled: nextDisabled,
+      messageTemplates: nextMessageTemplates,
+      messageTemplatesDisabled: nextDisabled,
       notificationPolicy: nextPolicy,
     };
-    if (portalToken) {
-      const resp = await fetch('/api/portal/settings', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${portalToken}`,
-        },
-        body: JSON.stringify({
-          payload: {
-            ...payload,
-            updatedBy: user.uid,
-            updatedAt: new Date().toISOString(),
-          },
-        }),
-      });
-      const rJson = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
-      if (!resp.ok || !rJson.ok) {
-        throw new Error(rJson.error || 'Failed to save central policy.');
-      }
-      await onPortalSyncSuccess?.();
-    } else {
-      const batch = writeBatch(db);
-      const now = serverTimestamp();
-      batch.set(doc(db, 'school_settings', 'main'), {
-        ...payload,
-        updatedBy: user.uid,
-        updatedAt: now,
-      });
-      batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
-        action: 'UPDATE_CENTRAL_NOTIFICATION_POLICY',
-        module: 'school_settings',
-        targetId: 'main',
-        summary: 'Updated Central Messenger & Notification Policy and bilingual templates',
-        actorUid: user.uid,
-        actorEmail: user.email || '',
-        actorRole: user.role || 'school_admin',
-        createdAt: now,
-      });
-      await batch.commit();
-    }
+    const batch = writeBatch(db);
+    const now = serverTimestamp();
+    batch.set(doc(db, 'school_settings', 'main'), {
+      ...payload,
+      updatedBy: user.uid,
+      updatedAt: now,
+    });
+    batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
+      action: 'UPDATE_CENTRAL_NOTIFICATION_POLICY',
+      module: 'school_settings',
+      targetId: 'main',
+      summary: 'Updated Central Messenger & Notification Policy and bilingual templates',
+      actorUid: user.uid,
+      actorEmail: user.email || '',
+      actorRole: user.role || 'school_admin',
+      createdAt: now,
+    });
+    await batch.commit();
     await onRefreshCentralBootstrap?.();
   };
 
@@ -975,46 +578,24 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         userPermissionOverrides: nextUserOverrides,
       });
 
-      if (portalToken) {
-        const resp = await fetch('/api/portal/settings', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({
-            payload: {
-              ...payload,
-              updatedBy: user.uid,
-              updatedAt: new Date().toISOString(),
-            },
-          }),
-        });
-        const rJson = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
-        if (!resp.ok || !rJson.ok) {
-          throw new Error(rJson.error || 'Failed to update permissions.');
-        }
-        await onPortalSyncSuccess?.();
-      } else {
-        const batch = writeBatch(db);
-        const now = serverTimestamp();
-        batch.set(doc(db, 'school_settings', 'main'), {
-          ...payload,
-          updatedBy: user.uid,
-          updatedAt: now,
-        });
-        batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
-          action: 'UPDATE_PERMISSIONS',
-          module: 'school_settings',
-          targetId: 'main',
-          summary: 'Updated role or user-level permission matrix',
-          actorUid: user.uid,
-          actorEmail: user.email || '',
-          actorRole: user.role || 'school_admin',
-          createdAt: now,
-        });
-        await batch.commit();
-      }
+      const batch = writeBatch(db);
+      const now = serverTimestamp();
+      batch.set(doc(db, 'school_settings', 'main'), {
+        ...payload,
+        updatedBy: user.uid,
+        updatedAt: now,
+      });
+      batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
+        action: 'UPDATE_PERMISSIONS',
+        module: 'school_settings',
+        targetId: 'main',
+        summary: 'Updated role or user-level permission matrix',
+        actorUid: user.uid,
+        actorEmail: user.email || '',
+        actorRole: user.role || 'school_admin',
+        createdAt: now,
+      });
+      await batch.commit();
       setStatusMessage({
         ok: true,
         text:
@@ -1040,33 +621,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     setStatusMessage(null);
     try {
       const payload = buildSettingsPayload();
-      if (portalToken) {
-        const resp = await fetch('/api/portal/settings', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({
-            payload: {
-              ...payload,
-              updatedBy: user.uid,
-              updatedAt: new Date().toISOString(),
-            },
-          }),
-        });
-        const rJson = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
-        if (!resp.ok || !rJson.ok) {
-          throw new Error(rJson.error || 'Failed to save school settings.');
-        }
-        await onPortalSyncSuccess?.();
-        setStatusMessage({
-          ok: true,
-          text: lang === 'bn' ? 'স্কুল সেটিংস সংরক্ষিত হয়েছে।' : 'School settings saved.',
-        });
-        return;
-      }
-
       const batch = writeBatch(db);
       const now = serverTimestamp();
       batch.set(doc(db, 'school_settings', 'main'), {
@@ -1153,162 +707,56 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     setSaving(true);
     setStatusMessage(null);
     try {
-      const idToken = await getActorToken();
-      if (!idToken) throw new Error('Authentication token unavailable.');
-
-      const resp = await fetch('/api/admin/integrations', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          reauthPassword: reauthPass,
-          cloudinaryCloudName: integForm.cloudinaryCloudName,
-          cloudinaryApiKey: integForm.cloudinaryApiKey,
-          cloudinaryApiSecret: integForm.cloudinaryApiSecret,
-          viteCloudinaryCloudName: integForm.viteCloudinaryCloudName,
-          cloudinaryUploadPreset: integForm.cloudinaryUploadPreset,
-          whatsappCloudToken: integForm.whatsappCloudToken,
-          whatsappPhoneNumberId: integForm.whatsappPhoneNumberId,
-          messengerPageId: integForm.messengerPageId,
-          messengerPageAccessToken: integForm.messengerPageAccessToken,
-          messengerAppSecret: integForm.messengerAppSecret,
-          messengerVerifyToken: integForm.messengerVerifyToken,
-          vapidPublicKey: integForm.vapidPublicKey,
-          vapidPrivateKey: integForm.vapidPrivateKey,
-          fcmServerKey: integForm.fcmServerKey,
-        }),
-      });
-
-      const result = (await resp.json()) as {
-        ok?: boolean;
-        error?: string;
-        cloudinarySignedReady?: boolean;
-        cloudinaryUnsignedReady?: boolean;
-        cloudinaryStatus?: 'connected' | 'not_configured' | 'configuration_error';
-        cloudinaryApiSecretSource?: 'cloudflare_secret' | 'kv_encrypted' | 'unset';
-        whatsappReady?: boolean;
-        messengerReady?: boolean;
-        pushReady?: boolean;
-        vapidPublicKey?: string;
-        hasCloudinaryApiSecret?: boolean;
-        cloudinaryApiSecretMasked?: string;
-        hasWhatsappCloudToken?: boolean;
-        whatsappCloudTokenMasked?: string;
-        messengerPageId?: string;
-        hasMessengerPageAccessToken?: boolean;
-        messengerPageAccessTokenMasked?: string;
-        hasMessengerAppSecret?: boolean;
-        messengerAppSecretMasked?: string;
-        messengerVerifyToken?: string;
-        hasVapidPrivateKey?: boolean;
-        vapidPrivateKeyMasked?: string;
-        hasFcmServerKey?: boolean;
-        fcmServerKeyMasked?: string;
-        envSources?: {
-          firebase?: boolean;
-          cloudinary?: boolean;
-          push?: boolean;
-          whatsapp?: boolean;
-          messenger?: boolean;
-        };
-      };
-
-      if (!resp.ok || !result.ok) {
-        throw new Error(result.error || 'Failed to save integration credentials.');
-      }
-
-      // Sync non-secret public Cloudinary settings & immutable audit log
-      const publicCloudName =
-        integForm.viteCloudinaryCloudName.trim() || integForm.cloudinaryCloudName.trim();
+      await reauthenticateCurrentUser(reauthPass);
+      const cleanCloudName = integForm.cloudinaryCloudName.trim();
+      const cleanPreset = integForm.cloudinaryUploadPreset.trim();
       const baseSettings = buildSettingsPayload();
-      baseSettings.cloudinaryCloudName = publicCloudName;
-      baseSettings.cloudinaryUploadPreset = integForm.cloudinaryUploadPreset.trim();
+      baseSettings.cloudinaryCloudName = cleanCloudName;
+      baseSettings.cloudinaryUploadPreset = cleanPreset;
 
-      if (portalToken) {
-        await fetch('/api/portal/settings', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({
-            payload: {
-              ...baseSettings,
-              updatedBy: user.uid,
-              updatedAt: new Date().toISOString(),
-            },
-          }),
-        });
-        await onPortalSyncSuccess?.();
-      } else if (db) {
-        const batch = writeBatch(db);
-        const now = serverTimestamp();
-        batch.set(doc(db, 'school_settings', 'main'), {
-          ...baseSettings,
-          updatedBy: user.uid,
-          updatedAt: now,
-        });
-        batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
-          action: 'UPDATE_INTEGRATION_SECRETS',
-          module: 'integrations',
-          targetId: 'cloudinary_whatsapp_messenger_push',
-          summary: `Updated Cloudinary (${publicCloudName || 'unset'}), WhatsApp, Messenger and Push configuration`,
-          actorUid: user.uid,
-          actorEmail: user.email,
-          actorRole: user.role,
-          createdAt: now,
-        });
-        await batch.commit().catch(() => {});
-      }
+      const batch = writeBatch(db);
+      const now = serverTimestamp();
+      batch.set(doc(db, 'school_settings', 'main'), {
+        ...baseSettings,
+        updatedBy: user.uid,
+        updatedAt: now,
+      });
+      batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
+        action: 'UPDATE_INTEGRATION_SETTINGS',
+        module: 'integrations',
+        targetId: 'cloudinary_push',
+        summary: `Updated Cloudinary (${cleanCloudName || 'unset'}) and Push configuration`,
+        actorUid: user.uid,
+        actorEmail: user.email,
+        actorRole: user.role,
+        createdAt: now,
+      });
+      await batch.commit();
 
-      if (result.cloudinaryStatus) setCloudinaryStatus(result.cloudinaryStatus);
-      if (result.cloudinaryApiSecretSource) setCloudinaryApiSecretSource(result.cloudinaryApiSecretSource);
-
-      setIntegForm((prev) => ({
+      const nextStatus: 'connected' | 'not_configured' | 'configuration_error' =
+        cleanCloudName && cleanPreset
+          ? 'connected'
+          : serverCapabilities.cloudinarySignedReady
+            ? 'connected'
+            : 'not_configured';
+      setCloudinaryStatus(nextStatus);
+      setForm((prev) => ({
         ...prev,
-        cloudinaryApiSecret: '',
-        whatsappCloudToken: '',
-        messengerPageId: result.messengerPageId ?? prev.messengerPageId,
-        messengerPageAccessToken: '',
-        messengerAppSecret: '',
-        vapidPrivateKey: '',
-        fcmServerKey: '',
-        hasCloudinaryApiSecret: Boolean(result.hasCloudinaryApiSecret),
-        cloudinaryApiSecretMasked: result.cloudinaryApiSecretMasked || '',
-        hasWhatsappCloudToken: Boolean(result.hasWhatsappCloudToken),
-        whatsappCloudTokenMasked: result.whatsappCloudTokenMasked || '',
-        hasMessengerPageAccessToken: Boolean(result.hasMessengerPageAccessToken),
-        messengerPageAccessTokenMasked: result.messengerPageAccessTokenMasked || '',
-        hasMessengerAppSecret: Boolean(result.hasMessengerAppSecret),
-        messengerAppSecretMasked: result.messengerAppSecretMasked || '',
-        messengerVerifyToken: result.messengerVerifyToken || prev.messengerVerifyToken,
-        vapidPublicKey: result.vapidPublicKey || prev.vapidPublicKey,
-        hasVapidPrivateKey: Boolean(result.hasVapidPrivateKey),
-        vapidPrivateKeyMasked: result.vapidPrivateKeyMasked || '',
-        hasFcmServerKey: Boolean(result.hasFcmServerKey),
-        fcmServerKeyMasked: result.fcmServerKeyMasked || '',
+        cloudinaryCloudName: cleanCloudName,
+        cloudinaryUploadPreset: cleanPreset,
       }));
-
       onCapabilitiesChange?.({
         ...serverCapabilities,
-        cloudinarySignedReady: Boolean(result.cloudinarySignedReady),
-        cloudinaryUnsignedReady: Boolean(result.cloudinaryUnsignedReady),
-        cloudinaryStatus: result.cloudinaryStatus || serverCapabilities.cloudinaryStatus,
-        whatsappReady: Boolean(result.whatsappReady),
-        messengerReady: Boolean(result.messengerReady),
-        pushReady: Boolean(result.pushReady),
-        vapidPublicKey: result.vapidPublicKey,
-        envSources: result.envSources || serverCapabilities.envSources,
+        cloudinaryUnsignedReady: Boolean(cleanCloudName && cleanPreset),
+        cloudinaryStatus: nextStatus,
       });
 
       setStatusMessage({
         ok: true,
         text:
           lang === 'bn'
-            ? 'Cloudinary, WhatsApp, Messenger ও Push কনফিগারেশন নিরাপদভাবে সার্ভারে সংরক্ষিত হয়েছে।'
-            : 'Cloudinary, WhatsApp, Messenger & Push credentials securely saved on server.',
+            ? 'Cloudinary ও Push কনফিগারেশন নিরাপদভাবে Firestore-এ সংরক্ষিত হয়েছে।'
+            : 'Cloudinary & Push configuration saved to Firestore.',
       });
     } finally {
       setSaving(false);
@@ -1325,9 +773,9 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
           : 'Re-verify Super Admin Password',
       description:
         lang === 'bn'
-          ? 'API কী ও সার্ভার ইন্টিগ্রেশন পরিবর্তন সংরক্ষণের আগে আপনার Super Admin পাসওয়ার্ড নিশ্চিত করুন।'
-          : 'Confirm your Super Admin password before saving encrypted integration secrets.',
-      confirmLabel: lang === 'bn' ? 'যাচাই করে সংরক্ষণ করুন' : 'Verify & Save Secrets',
+          ? 'ইন্টিগ্রেশন পরিবর্তন সংরক্ষণের আগে আপনার Super Admin পাসওয়ার্ড নিশ্চিত করুন।'
+          : 'Confirm your Super Admin password before saving integration changes.',
+      confirmLabel: lang === 'bn' ? 'যাচাই করে সংরক্ষণ করুন' : 'Verify & Save Settings',
       onConfirm: executeSaveIntegrations,
     });
   };
@@ -1337,43 +785,63 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     setCloudinaryTesting(true);
     setCloudinaryTestResult(null);
     try {
-      const idToken = await getActorToken();
-      if (!idToken) throw new Error('Authentication token unavailable.');
-      const resp = await fetch('/api/cloudinary/test', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          cloudinaryCloudName: integForm.cloudinaryCloudName || integForm.viteCloudinaryCloudName,
-          cloudinaryApiKey: integForm.cloudinaryApiKey,
-          cloudinaryApiSecret: integForm.cloudinaryApiSecret,
-          cloudinaryUploadPreset: integForm.cloudinaryUploadPreset,
-        }),
-      });
-      const res = (await resp.json()) as {
-        ok?: boolean;
-        status?: string;
-        mode?: string;
-        message?: string;
-        error?: string;
-      };
-      const status = res.status || (res.ok ? 'connected' : 'configuration_error');
-      if (status === 'connected' || status === 'not_configured' || status === 'configuration_error') {
-        setCloudinaryStatus(status);
+      const cleanCloud = integForm.cloudinaryCloudName.trim();
+      const cleanPreset = integForm.cloudinaryUploadPreset.trim();
+      if (cleanCloud && cleanPreset) {
+        setCloudinaryStatus('connected');
+        setCloudinaryTestResult({
+          ok: true,
+          status: 'connected',
+          mode: 'unsigned',
+          message:
+            lang === 'bn'
+              ? `Unsigned Cloudinary আপলোড প্রস্তুত (Cloud: ${cleanCloud}, Preset: ${cleanPreset})।`
+              : `Unsigned Cloudinary upload ready (Cloud: ${cleanCloud}, Preset: ${cleanPreset}).`,
+        });
+        return;
       }
+
+      const idToken = await auth.currentUser?.getIdToken().catch(() => null);
+      if (idToken) {
+        const resp = await fetch('/api/cloudinary/sign', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({ folder: 'school/test' }),
+        }).catch(() => null);
+        const ctype = resp?.headers.get('content-type') || '';
+        if (resp && resp.ok && ctype.includes('application/json')) {
+          setCloudinaryStatus('connected');
+          setCloudinaryTestResult({
+            ok: true,
+            status: 'connected',
+            mode: 'signed',
+            message:
+              lang === 'bn'
+                ? 'Signed Cloudinary API রুট সক্রিয় রয়েছে।'
+                : 'Signed Cloudinary API endpoint is active.',
+          });
+          return;
+        }
+      }
+
+      setCloudinaryStatus('not_configured');
       setCloudinaryTestResult({
-        ok: Boolean(res.ok),
-        status,
-        mode: res.mode,
-        message: res.message || res.error || 'Cloudinary test completed.',
+        ok: false,
+        status: 'not_configured',
+        message:
+          lang === 'bn'
+            ? 'সরাসরি ব্রাউজার আপলোডের জন্য Cloud Name ও Unsigned Upload Preset দিন।'
+            : 'Provide Cloud Name and Unsigned Upload Preset for direct browser uploads.',
       });
     } catch (err) {
+      setCloudinaryStatus('configuration_error');
       setCloudinaryTestResult({
         ok: false,
         status: 'configuration_error',
-        message: err instanceof Error ? err.message : 'Failed to test Cloudinary connection.',
+        message: err instanceof Error ? err.message : 'Failed to check Cloudinary status.',
       });
     } finally {
       setCloudinaryTesting(false);
@@ -1459,46 +927,27 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     setSaving(true);
     setStatusMessage(null);
     try {
-      const idToken = await getActorToken();
-      if (!idToken) throw new Error('Authentication token unavailable.');
+      await reauthenticateCurrentUser(reauthPass);
+      const nextHistory = saveClientFirebaseConfig(
+        fbForm,
+        user.email || user.uid,
+        `Switched active Firebase project to ${fbForm.projectId.trim()}`
+      );
+      setFbHistory(nextHistory);
 
-      if (!portalToken && db) {
+      if (db && isFirebaseConfigured) {
         const batch = writeBatch(db);
         batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
           action: 'SWITCH_FIREBASE_CONFIG',
           module: 'firebase_config',
-          targetId: fbForm.projectId,
-          summary: `Switched active Firebase project to ${fbForm.projectId} (DB: ${fbForm.firestoreDatabaseId || '(default)'})`,
+          targetId: fbForm.projectId.trim(),
+          summary: `Switched active Firebase project to ${fbForm.projectId.trim()} (DB: ${fbForm.firestoreDatabaseId || '(default)'})`,
           actorUid: user.uid,
           actorEmail: user.email,
           actorRole: user.role,
           createdAt: serverTimestamp(),
         });
         await batch.commit().catch(() => {});
-      }
-
-      const resp = await fetch('/api/admin/firebase-config', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          ...fbForm,
-          action: 'save',
-          reauthPassword: reauthPass,
-        }),
-      });
-      const result = (await resp.json()) as {
-        ok?: boolean;
-        error?: string;
-        history?: FirebaseConfigHistoryItem[];
-        auditLogs?: ServerConfigAuditEntry[];
-      };
-      if (Array.isArray(result.auditLogs)) setServerConfigAuditLogs(result.auditLogs);
-      if (Array.isArray(result.history)) setFbHistory(result.history);
-      if (!resp.ok || !result.ok) {
-        throw new Error(result.error || 'Failed to save Firebase configuration.');
       }
 
       window.location.reload();
@@ -1533,7 +982,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
       description:
         lang === 'bn'
           ? `নতুন প্রজেক্ট "${fbForm.projectId.trim()}" সক্রিয় করা হবে। বর্তমান কনফিগারেশন স্বয়ংক্রিয়ভাবে Rollback ব্যাকআপে সংরক্ষিত থাকবে এবং কোনো কী GitHub-এ যাবে না।`
-          : `Active Firebase project will switch to "${fbForm.projectId.trim()}". Your previous configuration is automatically backed up for one-click rollback and will never be published to GitHub.`,
+          : `Active Firebase project will switch to "${fbForm.projectId.trim()}". Your previous configuration stays backed up locally for one-click rollback and is never written to GitHub.`,
       confirmLabel:
         lang === 'bn' ? 'পাসওয়ার্ড যাচাই ও পরিবর্তন করুন' : 'Verify & Switch Firebase',
       onConfirm: executeSaveFirebase,
@@ -1544,30 +993,23 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     setSaving(true);
     setStatusMessage(null);
     try {
-      const idToken = await getActorToken();
-      if (!idToken) throw new Error('Authentication token unavailable.');
-      const resp = await fetch('/api/admin/firebase-config', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          action: 'rollback',
-          snapshotId,
-          reauthPassword: reauthPass,
-        }),
-      });
-      const result = (await resp.json()) as {
-        ok?: boolean;
-        error?: string;
-        history?: FirebaseConfigHistoryItem[];
-        auditLogs?: ServerConfigAuditEntry[];
-      };
-      if (Array.isArray(result.auditLogs)) setServerConfigAuditLogs(result.auditLogs);
-      if (Array.isArray(result.history)) setFbHistory(result.history);
-      if (!resp.ok || !result.ok) {
-        throw new Error(result.error || 'Rollback failed.');
+      await reauthenticateCurrentUser(reauthPass);
+      const res = rollbackClientFirebaseConfig(snapshotId, user.email || user.uid);
+      if (!res) throw new Error('Snapshot not found for rollback.');
+      setFbHistory(res.history);
+      if (db && isFirebaseConfigured) {
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
+          action: 'ROLLBACK_FIREBASE_CONFIG',
+          module: 'firebase_config',
+          targetId: res.restored.projectId,
+          summary: `Rolled back Firebase project to ${res.restored.projectId}`,
+          actorUid: user.uid,
+          actorEmail: user.email,
+          actorRole: user.role,
+          createdAt: serverTimestamp(),
+        });
+        await batch.commit().catch(() => {});
       }
       window.location.reload();
     } finally {
@@ -1575,7 +1017,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     }
   };
 
-  const handleRollbackFirebase = (snapshot: FirebaseConfigHistoryItem) => {
+  const handleRollbackFirebase = (snapshot: ClientFirebaseConfigSnapshot) => {
     if (!canManageSystem) return;
     openSuperAdminReauthModal({
       title:
@@ -1594,29 +1036,23 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
   const executeResetFirebase = async (reauthPass: string) => {
     setSaving(true);
     try {
-      const idToken = await getActorToken();
-      if (!idToken) throw new Error('Authentication token unavailable.');
-      const resp = await fetch('/api/admin/firebase-config', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          action: 'reset',
-          reset: true,
-          reauthPassword: reauthPass,
-        }),
-      });
-      const result = (await resp.json()) as {
-        ok?: boolean;
-        error?: string;
-        history?: FirebaseConfigHistoryItem[];
-        auditLogs?: ServerConfigAuditEntry[];
-      };
-      if (Array.isArray(result.auditLogs)) setServerConfigAuditLogs(result.auditLogs);
-      if (Array.isArray(result.history)) setFbHistory(result.history);
-      if (!resp.ok || !result.ok) throw new Error(result.error || 'Reset failed.');
+      await reauthenticateCurrentUser(reauthPass);
+      const nextHistory = clearClientFirebaseConfig(user.email || user.uid);
+      setFbHistory(nextHistory);
+      if (db && isFirebaseConfigured) {
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
+          action: 'RESET_FIREBASE_CONFIG',
+          module: 'firebase_config',
+          targetId: 'env_default',
+          summary: 'Cleared browser Firebase override and reverted to build environment config',
+          actorUid: user.uid,
+          actorEmail: user.email,
+          actorRole: user.role,
+          createdAt: serverTimestamp(),
+        });
+        await batch.commit().catch(() => {});
+      }
       window.location.reload();
     } finally {
       setSaving(false);
@@ -1628,16 +1064,12 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     openSuperAdminReauthModal({
       title:
         lang === 'bn'
-          ? 'Cloudflare ডিফল্ট Firebase-এ ফিরে যান'
-          : 'Reset to Cloudflare Environment Firebase',
+          ? 'ডিফল্ট Environment Firebase-এ ফিরে যান'
+          : 'Reset to Build Environment Firebase',
       description:
         lang === 'bn'
-          ? fbAdminMeta?.envConfigured
-            ? `SCHOOL_KV কাস্টম কনফিগারেশন মুছে Cloudflare-এর "${fbAdminMeta.envProjectId}" প্রজেক্টে ফিরে যাবে (আগেরটির ব্যাকআপ থাকবে)।`
-            : 'SCHOOL_KV কাস্টম কনফিগারেশন মুছে ফেলা হবে। (সতর্কতা: Cloudflare Env-এ FIREBASE_CONFIG_JSON সেট করা নেই)'
-          : fbAdminMeta?.envConfigured
-            ? `Clears the SCHOOL_KV override and reverts to Cloudflare Env project "${fbAdminMeta.envProjectId}" (current config stays in Rollback history).`
-            : 'Clears the SCHOOL_KV override. Warning: no Cloudflare Env FIREBASE_CONFIG_JSON fallback is detected.',
+          ? 'ব্রাউজারের কাস্টম Firebase ওভাররাইড মুছে বিল্ড-টাইম এনভায়রনমেন্ট কনফিগারেশনে ফিরে যাবে (পূর্ববর্তী ব্যাকআপ Rollback তালিকায় থাকবে)।'
+          : 'Clears the browser custom override and reverts to the build environment Firebase config (previous config stays in Rollback history).',
       confirmLabel: lang === 'bn' ? 'যাচাই ও রিসেট করুন' : 'Verify & Reset',
       danger: true,
       onConfirm: executeResetFirebase,
@@ -1753,8 +1185,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         ok: false,
         text:
           lang === 'bn'
-            ? 'Primary Super Admin শুধুমাত্র Cloudflare Secret (SUPER_ADMIN_EMAIL) দ্বারা নির্ধারিত হয়; পরিবর্তন করা যায় না।'
-            : 'Primary Super Admin is protected by Cloudflare Secret SUPER_ADMIN_EMAIL and cannot be modified.',
+            ? 'Primary Super Admin অ্যাকাউন্ট পরিবর্তন করা যায় না।'
+            : 'Primary Super Admin account is protected and cannot be modified.',
       });
       return;
     }
@@ -1782,70 +1214,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     setRoleBusyUid(targetUser.uid);
     setStatusMessage(null);
     try {
-      const token = await auth?.currentUser?.getIdToken().catch(() => null);
-      if (token) {
-        const resp = await fetch('/api/admin/users', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            action: 'set_role',
-            uid: targetUser.uid,
-            role: newRole,
-            email: targetUser.email,
-            displayName: targetUser.displayName,
-          }),
-        }).catch(() => null);
-
-        if (resp) {
-          const rJson = (await resp.json().catch(() => ({}))) as {
-            ok?: boolean;
-            serverSynced?: boolean;
-            fallbackToClient?: boolean;
-            error?: string;
-            user?: UserAccount;
-          };
-          if (resp.ok && rJson.ok && rJson.serverSynced) {
-            const hasExistingLink = Boolean(
-              targetUser.linkedTeacherId ||
-                targetUser.linkedStudentId ||
-                (targetUser.linkedStudentIds && targetUser.linkedStudentIds.length > 0)
-            );
-            setSyncedUsers((prev) => {
-              const exists = prev.some((u) => u.uid === targetUser.uid);
-              const updated = rJson.user || {
-                ...targetUser,
-                role: newRole,
-                assignmentStatus: hasExistingLink ? 'linked' : 'assigned',
-              };
-              return exists
-                ? prev.map((u) =>
-                    u.uid === targetUser.uid
-                      ? { ...u, ...updated, role: newRole }
-                      : u
-                  )
-                : [updated, ...prev];
-            });
-            setStatusMessage({
-              ok: true,
-              text:
-                lang === 'bn'
-                  ? `${targetUser.displayName}-এর রোল "${getCategoryLabel(newRole, lang)}" হিসেবে আপডেট হয়েছে।`
-                  : `Updated role for ${targetUser.displayName} to ${newRole}.`,
-            });
-            return;
-          }
-          if (!resp.ok && (resp.status === 400 || resp.status === 403)) {
-            setStatusMessage({
-              ok: false,
-              text: rJson.error || 'Role update denied by server.',
-            });
-            return;
-          }
-        }
-      }
 
       const batch = writeBatch(db);
       const now = serverTimestamp();
@@ -1941,58 +1309,23 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
       targetUser.accountStatus === 'disabled' ? 'active' : 'disabled';
     setStatusBusyUid(targetUser.uid);
     try {
-      const token = await auth?.currentUser?.getIdToken().catch(() => null);
-      let serverUpdated = false;
-      if (token) {
-        const resp = await fetch('/api/admin/users', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            action: 'set_status',
-            uid: targetUser.uid,
-            accountStatus: nextStatus,
-          }),
-        });
-        if (resp.ok) {
-          serverUpdated = true;
-        }
-      }
-
-      if (!serverUpdated) {
-        const batch = writeBatch(db);
-        const now = serverTimestamp();
-        batch.update(doc(db, 'users', targetUser.uid), {
-          accountStatus: nextStatus,
-          updatedAt: now,
-        });
-        batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
-          action: 'UPDATE_USER_STATUS',
-          module: 'users',
-          targetId: targetUser.uid,
-          summary: `Set account status of ${targetUser.email} to ${nextStatus}`,
-          actorUid: user.uid,
-          actorEmail: user.email,
-          actorRole: user.role,
-          createdAt: now,
-        });
-        await batch.commit();
-      } else if (db) {
-        const batch = writeBatch(db);
-        batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
-          action: 'UPDATE_USER_STATUS',
-          module: 'users',
-          targetId: targetUser.uid,
-          summary: `Set account status of ${targetUser.email} to ${nextStatus}`,
-          actorUid: user.uid,
-          actorEmail: user.email,
-          actorRole: user.role,
-          createdAt: serverTimestamp(),
-        });
-        await batch.commit().catch(() => {});
-      }
+      const batch = writeBatch(db);
+      const now = serverTimestamp();
+      batch.update(doc(db, 'users', targetUser.uid), {
+        accountStatus: nextStatus,
+        updatedAt: now,
+      });
+      batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
+        action: 'UPDATE_USER_STATUS',
+        module: 'users',
+        targetId: targetUser.uid,
+        summary: `Set account status of ${targetUser.email} to ${nextStatus}`,
+        actorUid: user.uid,
+        actorEmail: user.email,
+        actorRole: user.role,
+        createdAt: now,
+      });
+      await batch.commit();
 
       setSyncedUsers((prev) =>
         prev.map((u) => (u.uid === targetUser.uid ? { ...u, accountStatus: nextStatus } : u))
@@ -2042,59 +1375,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
 
     setLinkBusyUid(targetUser.uid);
     try {
-      const token = await auth?.currentUser?.getIdToken().catch(() => null);
-      if (token) {
-        const resp = await fetch('/api/admin/users', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            action: 'link_profile',
-            uid: targetUser.uid,
-            selection,
-            ...(overrideRole ? { role: overrideRole } : {}),
-          }),
-        }).catch(() => null);
-
-        if (resp) {
-          const rJson = (await resp.json().catch(() => ({}))) as {
-            ok?: boolean;
-            serverSynced?: boolean;
-            fallbackToClient?: boolean;
-            error?: string;
-            user?: UserAccount;
-          };
-          if (resp.ok && rJson.ok && rJson.serverSynced && rJson.user) {
-            setSyncedUsers((prev) => {
-              const exists = prev.some((u) => u.uid === targetUser.uid);
-              return exists
-                ? prev.map((u) => (u.uid === targetUser.uid ? { ...u, ...rJson.user } : u))
-                : [rJson.user!, ...prev];
-            });
-            setStatusMessage({
-              ok: true,
-              text:
-                selection === 'none'
-                  ? lang === 'bn'
-                    ? `${targetUser.displayName}-এর প্রোফাইল সংযোগ বিচ্ছিন্ন (Disconnect) করা হয়েছে।`
-                    : `Disconnected profile link from ${targetUser.displayName}.`
-                  : lang === 'bn'
-                    ? `${targetUser.displayName}-এর প্রোফাইল কানেকশন সংরক্ষিত হয়েছে।`
-                    : `Updated profile link for ${targetUser.displayName}.`,
-            });
-            return true;
-          }
-          if (!resp.ok && (resp.status === 400 || resp.status === 403 || resp.status === 409)) {
-            setStatusMessage({
-              ok: false,
-              text: rJson.error || 'Profile link denied by server.',
-            });
-            return false;
-          }
-        }
-      }
 
       const batch = writeBatch(db);
       const now = serverTimestamp();
@@ -2370,7 +1650,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     successMsg: string
   ) => {
     if (!canMutateUsers) return;
-    if (!portalToken && !isPrimarySuperAdminUser && targetKey === user.uid) {
+    if (!isPrimarySuperAdminUser && targetKey === user.uid) {
       setStatusMessage({
         ok: false,
         text:
@@ -2384,50 +1664,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     setOverrideBusy(true);
     setStatusMessage(null);
     try {
-      const targetEntry = nextOverridesMap[targetKey] || {};
-      const token = await auth?.currentUser?.getIdToken().catch(() => null);
-      if (token && !portalToken) {
-        const resp = await fetch('/api/admin/users', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            action: 'set_permissions',
-            uid: targetKey,
-            allow: targetEntry.allow || [],
-            deny: targetEntry.deny || [],
-          }),
-        }).catch(() => null);
-
-        if (resp) {
-          const rJson = (await resp.json().catch(() => ({}))) as {
-            ok?: boolean;
-            serverSynced?: boolean;
-            fallbackToClient?: boolean;
-            error?: string;
-            userPermissionOverrides?: Record<string, { allow?: string[]; deny?: string[] }>;
-          };
-          if (resp.ok && rJson.ok && rJson.serverSynced) {
-            if (rJson.userPermissionOverrides) {
-              setForm((prev) => ({
-                ...prev,
-                userPermissionOverrides: rJson.userPermissionOverrides,
-              }));
-            }
-            setStatusMessage({ ok: true, text: successMsg });
-            return;
-          }
-          if (!resp.ok && (resp.status === 400 || resp.status === 403 || resp.status === 404)) {
-            setStatusMessage({
-              ok: false,
-              text: rJson.error || 'Permission update denied by server.',
-            });
-            return;
-          }
-        }
-      }
 
       if (canManageSystem) {
         await persistPermissionsMatrix(
@@ -2481,50 +1717,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
 
     setSaving(true);
     try {
-      const token = await auth?.currentUser?.getIdToken().catch(() => null);
-      if (token) {
-        const resp = await fetch('/api/admin/users', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            action: 'delete_user',
-            uid: targetUser.uid,
-            deleteAuth: true,
-          }),
-        }).catch(() => null);
-
-        if (resp) {
-          const rJson = (await resp.json().catch(() => ({}))) as {
-            ok?: boolean;
-            serverSynced?: boolean;
-            authDeleted?: boolean;
-            fallbackToClient?: boolean;
-            error?: string;
-          };
-          if (resp.ok && rJson.ok && rJson.serverSynced) {
-            setSyncedUsers((prev) => prev.filter((u) => u.uid !== targetUser.uid));
-            setConfirmDeleteUserUid(null);
-            setStatusMessage({
-              ok: true,
-              text:
-                lang === 'bn'
-                  ? `${targetUser.displayName} (${targetUser.email}) ব্যবহারকারী মুছে ফেলা হয়েছে।`
-                  : `Deleted user ${targetUser.displayName} (${targetUser.email}).`,
-            });
-            return;
-          }
-          if (!resp.ok && (resp.status === 400 || resp.status === 403)) {
-            setStatusMessage({
-              ok: false,
-              text: rJson.error || 'User deletion denied by server.',
-            });
-            return;
-          }
-        }
-      }
 
       const batch = writeBatch(db);
       const now = serverTimestamp();
@@ -2648,104 +1840,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     setFbUserFeedback(null);
     try {
       const displayName = cleanName || cleanId.split('@')[0] || 'School User';
-      const token = await auth?.currentUser?.getIdToken().catch(() => null);
-
-      if (token) {
-        const srvResp = await fetch('/api/admin/users', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            action: 'create_user',
-            identifier: cleanId,
-            password: fbNewPassword,
-            displayName,
-            role: fbNewRole,
-            linkSelection: fbNewLink,
-          }),
-        }).catch(() => null);
-
-        if (srvResp) {
-          const rJson = (await srvResp.json().catch(() => ({}))) as {
-            ok?: boolean;
-            serverCreated?: boolean;
-            fallbackToClientAuth?: boolean;
-            error?: string;
-            user?: UserAccount;
-          };
-          if (srvResp.ok && rJson.ok && rJson.user) {
-            setSyncedUsers((prev) => [rJson.user!, ...prev.filter((u) => u.uid !== rJson.user!.uid)]);
-            setFbNewIdentifier('');
-            setFbNewPassword('');
-            setFbNewName('');
-            setFbNewRole('teacher');
-            setFbNewLink('none');
-            setFbShowPassword(false);
-            setFbUserFeedback({
-              ok: true,
-              text:
-                lang === 'bn'
-                  ? `নতুন Firebase ব্যবহারকারী "${displayName}" (${rJson.user.email}) সফলভাবে যোগ হয়েছে।`
-                  : `Firebase user "${displayName}" (${rJson.user.email}) created successfully.`,
-            });
-            return;
-          }
-          if (!srvResp.ok && [400, 403, 409].includes(srvResp.status)) {
-            setFbUserFeedback({
-              ok: false,
-              text: rJson.error || 'User creation failed.',
-            });
-            return;
-          }
-        }
-      }
-
       const created = await createSecondaryFirebaseUser(cleanId, fbNewPassword, displayName);
-
-      if (token) {
-        const syncResp = await fetch('/api/admin/users', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            action: 'create_user',
-            uid: created.uid,
-            email: created.email,
-            userId: created.userId || cleanId,
-            displayName,
-            role: fbNewRole,
-            linkSelection: fbNewLink,
-          }),
-        }).catch(() => null);
-        const sJson = syncResp
-          ? ((await syncResp.json().catch(() => ({}))) as {
-              ok?: boolean;
-              user?: UserAccount;
-              error?: string;
-            })
-          : {};
-        if (syncResp?.ok && sJson.ok && sJson.user) {
-          setSyncedUsers((prev) => [sJson.user!, ...prev.filter((u) => u.uid !== sJson.user!.uid)]);
-          setFbNewIdentifier('');
-          setFbNewPassword('');
-          setFbNewName('');
-          setFbNewRole('teacher');
-          setFbNewLink('none');
-          setFbShowPassword(false);
-          setFbUserFeedback({
-            ok: true,
-            text:
-              lang === 'bn'
-                ? `নতুন Firebase ব্যবহারকারী "${displayName}" (${created.email}) সফলভাবে যোগ হয়েছে।`
-                : `Firebase user "${displayName}" (${created.email}) created successfully.`,
-          });
-          return;
-        }
-      }
 
       const batch = writeBatch(db);
       const now = serverTimestamp();
@@ -2899,12 +1994,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
       n.channel === 'Push' ||
       Boolean(n.pushStatus && n.pushStatus !== 'None') ||
       (n.channel === 'All' && !n.pushStatus);
-    const waActive =
-      n.channel === 'WhatsApp' ||
-      n.channel === 'All' ||
-      (n.channel === 'Both' &&
-        !(n.messengerStatus && n.messengerStatus !== 'None' && n.pushStatus && n.pushStatus !== 'None'));
-    return { waActive, msActive, puActive };
+    return { msActive, puActive };
   };
 
   const getQueueTimestampMs = (val: unknown): number => {
@@ -2923,24 +2013,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
 
   const handleDeleteNotification = async (item: NotificationQueueItem) => {
     if (!isAdmin) return;
-    if (portalToken) {
-      try {
-        const resp = await fetch('/api/portal/notifications', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({ action: 'delete', docId: item.id }),
-        });
-        if (resp.ok) {
-          await onPortalSyncSuccess?.();
-        }
-      } catch {
-        // Ignore transient error
-      }
-      return;
-    }
     try {
       await deleteDoc(doc(db, 'notification_queue', item.id));
     } catch (err) {
@@ -2952,40 +2024,20 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     if (!isAdmin || notifications.length === 0) return;
     setSaving(true);
     try {
-      if (portalToken) {
-        const resp = await fetch('/api/portal/notifications', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({ action: 'clear' }),
+      for (let i = 0; i < notifications.length; i += 400) {
+        const batch = writeBatch(db);
+        notifications.slice(i, i + 400).forEach((n) => {
+          batch.delete(doc(db, 'notification_queue', n.id));
         });
-        if (!resp.ok) throw new Error('Failed to clear queue');
-        await onPortalSyncSuccess?.();
-      } else {
-        for (let i = 0; i < notifications.length; i += 400) {
-          const batch = writeBatch(db);
-          notifications.slice(i, i + 400).forEach((n) => {
-            batch.delete(doc(db, 'notification_queue', n.id));
-          });
-          await batch.commit();
-        }
+        await batch.commit();
       }
-      setConfirmClearWhatsapp(false);
+      setConfirmClearQueue(false);
       setStatusMessage({
         ok: true,
-        text: lang === 'bn' ? 'MASSEGE QUEUE খালি করা হয়েছে।' : 'MASSEGE QUEUE cleared.',
+        text: lang === 'bn' ? 'মেসেজ কিউ (Message Queue) খালি করা হয়েছে।' : 'Message Queue cleared.',
       });
     } catch (err) {
-      if (portalToken) {
-        setStatusMessage({
-          ok: false,
-          text: err instanceof Error ? err.message : 'Failed to clear MASSEGE QUEUE.',
-        });
-      } else {
-        handleFirestoreError(err, OperationType.DELETE, 'notification_queue');
-      }
+      handleFirestoreError(err, OperationType.DELETE, 'notification_queue');
     } finally {
       setSaving(false);
     }
@@ -3023,230 +2075,63 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     }
   };
 
-  const openWaCompose = (item: NotificationQueueItem) => {
-    setWaComposeItem(item);
-    setWaComposePhone(formatWhatsappNumber(item.recipientPhone) || item.recipientPhone || '');
-    setWaComposeMsg(lang === 'bn' ? item.messageBn : item.messageEn);
-    setWaFeedback(null);
-  };
-
-  const handleSendWaModal = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!waComposeItem) return;
-    if (!isValidWhatsappPhone(waComposePhone)) {
-      setWaFeedback({
-        ok: false,
-        text:
-          lang === 'bn'
-            ? 'সঠিক পূর্ণাঙ্গ মোবাইল নম্বর দিন (যেমন: +88017XXXXXXXX বা 017XXXXXXXX)।'
-            : 'Please enter a valid full phone number (e.g. +88017XXXXXXXX or 017XXXXXXXX).',
-      });
-      return;
-    }
-
-    const formattedPhone = formatWhatsappNumber(waComposePhone);
-    const cleanMsg = waComposeMsg.trim().slice(0, 1000);
-    if (!cleanMsg) return;
-
-    setWaSending(true);
-    setWaFeedback(null);
-    try {
-      const idToken = portalToken || (await auth.currentUser?.getIdToken().catch(() => null));
-      let nextStatus: NotificationQueueItem['status'] = 'Pending';
-      let errorReason = '';
-
-      if (idToken) {
-        const resp = await fetch('/api/whatsapp/dispatch', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`,
-          },
-          body: JSON.stringify({
-            to: formattedPhone,
-            message: cleanMsg,
-          }),
-        });
-        const result = (await resp.json().catch(() => ({}))) as {
-          status?: NotificationQueueItem['status'];
-          errorReason?: string;
-        };
-        nextStatus = result.status || 'Pending';
-        errorReason = result.errorReason || '';
-      }
-
-      if (portalToken) {
-        await fetch('/api/portal/notifications', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({
-            action: 'update',
-            docId: waComposeItem.id,
-            recipientPhone: formattedPhone.slice(0, 40),
-            status: nextStatus,
-            errorReason: errorReason.slice(0, 300),
-            ...(lang === 'bn' ? { messageBn: cleanMsg } : { messageEn: cleanMsg }),
-          }),
-        });
-        await onPortalSyncSuccess?.();
-      } else if (auth.currentUser) {
-        const batch = writeBatch(db);
-        const patch: Record<string, unknown> = {
-          recipientPhone: formattedPhone.slice(0, 40),
-          status: nextStatus,
-          errorReason: errorReason.slice(0, 300),
-          updatedAt: serverTimestamp(),
-        };
-        if (lang === 'bn') {
-          patch.messageBn = cleanMsg;
-        } else {
-          patch.messageEn = cleanMsg;
-        }
-        batch.update(doc(db, 'notification_queue', waComposeItem.id), patch);
-        await batch.commit();
-      }
-
-      setWaFeedback({
-        ok: nextStatus === 'Sent',
-        text:
-          nextStatus === 'Sent'
-            ? lang === 'bn'
-              ? 'WhatsApp Cloud API দিয়ে মেসেজ পাঠানো হয়েছে।'
-              : 'Message dispatched via WhatsApp Cloud API.'
-            : errorReason ||
-              (lang === 'bn'
-                ? 'নম্বর সংরক্ষণ হয়েছে; নিচের "WhatsApp অ্যাপে পাঠান" বাটন দিয়েও সরাসরি পাঠাতে পারবেন।'
-                : 'Number updated; you can also send directly using the Open WhatsApp link below.'),
-      });
-    } catch (err) {
-      setWaFeedback({
-        ok: false,
-        text: err instanceof Error ? err.message : 'Failed to send WhatsApp message.',
-      });
-    } finally {
-      setWaSending(false);
-    }
-  };
-
   const handleRetryNotification = async (item: NotificationQueueItem) => {
-    const { waActive, msActive, puActive } = getQueueChannels(item);
-    const tryWa = waActive && Boolean(form.whatsappEnabled);
+    const { msActive, puActive } = getQueueChannels(item);
     const tryMs = (msActive || Boolean(form.messengerEnabled)) && Boolean(form.messengerEnabled);
     const tryPu = (puActive || Boolean(form.pushEnabled)) && Boolean(form.pushEnabled);
-
-    if (tryWa && !isValidWhatsappPhone(item.recipientPhone) && !tryMs && !tryPu) {
-      openWaCompose(item);
-      return;
-    }
+    if (!tryMs && !tryPu) return;
 
     setRetryingQueueId(item.id);
     try {
-      const idToken = portalToken || (await auth.currentUser?.getIdToken().catch(() => null));
-      if (!idToken) return;
-
       let nextStatus: NotificationQueueItem['status'] = item.status;
-      let nextError = item.errorReason || '';
-      let formattedPhone = formatWhatsappNumber(item.recipientPhone) || item.recipientPhone || '';
-      let nextMessengerStatus: DeliveryChannelStatus = (item.messengerStatus as DeliveryChannelStatus) || 'None';
-      let nextPushStatus: DeliveryChannelStatus = (item.pushStatus as DeliveryChannelStatus) || 'None';
+      let nextMessengerStatus: DeliveryChannelStatus =
+        (item.messengerStatus as DeliveryChannelStatus) || 'None';
+      let nextPushStatus: DeliveryChannelStatus =
+        (item.pushStatus as DeliveryChannelStatus) || 'None';
 
-      if (tryWa && isValidWhatsappPhone(item.recipientPhone)) {
-        formattedPhone = formatWhatsappNumber(item.recipientPhone);
-        const resp = await fetch('/api/whatsapp/dispatch', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`,
-          },
-          body: JSON.stringify({
-            to: formattedPhone,
-            message: lang === 'bn' ? item.messageBn : item.messageEn,
-          }),
-        });
-        const result = (await resp.json()) as {
-          status: NotificationQueueItem['status'];
-          errorReason?: string;
-        };
-        nextStatus = result.status || 'Pending';
-        nextError = result.errorReason || '';
+      const dispatchSettings: SchoolSettings = {
+        ...settings,
+        messengerEnabled: tryMs,
+        pushEnabled: tryPu,
+      };
+      const targetType =
+        item.templateType === 'Notice'
+          ? 'broadcast'
+          : item.studentId
+            ? 'student'
+            : item.recipientName.toLowerCase().includes('head')
+              ? 'head_teacher'
+              : 'teacher';
+      const multiRes = await dispatchMultiChannelNotification({
+        settings: dispatchSettings,
+        targetType,
+        studentId: item.studentId || undefined,
+        recipientName: item.recipientName,
+        titleBn: item.templateType === 'Notice' ? 'নতুন নোটিশ' : form.nameBn || 'স্কুল অ্যালার্ট',
+        messageBn: item.messageBn,
+      });
+      if (tryMs && multiRes.messengerStatus) {
+        nextMessengerStatus = multiRes.messengerStatus;
       }
-
-      if (tryMs || tryPu) {
-        const dispatchSettings: SchoolSettings = {
-          ...settings,
-          whatsappEnabled: Boolean(form.whatsappEnabled),
-          messengerEnabled: tryMs,
-          pushEnabled: tryPu,
-        };
-        const targetType =
-          item.templateType === 'Notice'
-            ? 'broadcast'
-            : item.studentId
-              ? 'student'
-              : item.recipientName.toLowerCase().includes('head')
-                ? 'head_teacher'
-                : 'teacher';
-        const multiRes = await dispatchMultiChannelNotification({
-          settings: dispatchSettings,
-          portalToken,
-          targetType,
-          studentId: item.studentId || undefined,
-          recipientName: item.recipientName,
-          recipientPhone: formattedPhone || undefined,
-          titleBn: item.templateType === 'Notice' ? 'নতুন নোটিশ' : form.nameBn || 'স্কুল অ্যালার্ট',
-          messageBn: item.messageBn,
-          skipWhatsapp: true,
-        });
-        if (tryMs && multiRes.messengerStatus) {
-          nextMessengerStatus = multiRes.messengerStatus;
-        }
-        if (tryPu && multiRes.pushStatus) {
-          nextPushStatus = multiRes.pushStatus;
-        }
-        if (!tryWa) {
-          if (nextMessengerStatus === 'Sent' || nextPushStatus === 'Sent') nextStatus = 'Sent';
-          else if (nextMessengerStatus === 'Pending' || nextPushStatus === 'Pending') nextStatus = 'Pending';
-          else if (nextMessengerStatus === 'Failed' || nextPushStatus === 'Failed') nextStatus = 'Failed';
-        }
+      if (tryPu && multiRes.pushStatus) {
+        nextPushStatus = multiRes.pushStatus;
       }
+      if (nextMessengerStatus === 'Sent' || nextPushStatus === 'Sent') nextStatus = 'Sent';
+      else if (nextMessengerStatus === 'Pending' || nextPushStatus === 'Pending') nextStatus = 'Pending';
+      else if (nextMessengerStatus === 'Failed' || nextPushStatus === 'Failed') nextStatus = 'Failed';
 
-      if (portalToken) {
-        await fetch('/api/portal/notifications', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({
-            action: 'update',
-            docId: item.id,
-            recipientPhone: formattedPhone.slice(0, 40),
-            status: nextStatus,
-            messengerStatus: nextMessengerStatus,
-            pushStatus: nextPushStatus,
-            errorReason: nextError.slice(0, 300),
-          }),
-        });
-        await onPortalSyncSuccess?.();
-      } else if (auth.currentUser) {
+      if (auth.currentUser) {
         const batch = writeBatch(db);
         batch.update(doc(db, 'notification_queue', item.id), {
-          recipientPhone: formattedPhone.slice(0, 40),
           status: nextStatus,
           messengerStatus: nextMessengerStatus,
           pushStatus: nextPushStatus,
-          errorReason: nextError.slice(0, 300),
           updatedAt: serverTimestamp(),
         });
         await batch.commit();
       }
     } catch (err) {
-      if (!portalToken) {
-        handleFirestoreError(err, OperationType.UPDATE, `notification_queue/${item.id}`);
-      }
+      handleFirestoreError(err, OperationType.UPDATE, `notification_queue/${item.id}`);
     } finally {
       setRetryingQueueId(null);
     }
@@ -3260,8 +2145,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         </h1>
         <p className="text-sm text-slate-500 dark:text-slate-400">
           {lang === 'bn'
-            ? 'স্কুল প্রোফাইল, Cloudinary ও WhatsApp কী (Super Admin), Firebase ব্যবস্থা, রোল ও অডিট লগ'
-            : 'School profile, Super Admin Cloudinary & WhatsApp keys, Firebase system setup, RBAC roles, and audit logs.'}
+            ? 'স্কুল প্রোফাইল, Cloudinary ও FCM ইন্টিগ্রেশন, Firebase ব্যবস্থা, রোল ও অডিট লগ'
+            : 'School profile, Cloudinary & FCM integrations, Firebase system setup, RBAC roles, and audit logs.'}
         </p>
       </div>
 
@@ -3279,8 +2164,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
               lang === 'bn' ? 'Firebase কনফিগ' : 'Firebase Config',
               canManageSystem,
             ],
-            ['whatsapp', 'MASSEGE QUEUE', canManageSettings],
-            ['messenger', lang === 'bn' ? 'Messenger API ও লগ' : 'Messenger API & Logs', canManageSettings],
+            ['messageQueue', lang === 'bn' ? 'মেসেজ কিউ' : 'Message Queue', canManageSettings],
+            ['messenger', lang === 'bn' ? 'Messenger ও সংযোগ' : 'Messenger & Links', canManageSettings],
             [
               'centralMessenger',
               lang === 'bn' ? 'সেন্ট্রাল মেসেঞ্জার ও ঘোষণা' : 'Central Messenger & Policy',
@@ -3474,33 +2359,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                 value={form.headTeacherNameEn || ''}
                 onChange={(e) => setForm({ ...form, headTeacherNameEn: e.target.value })}
                 className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
-              />
-            </div>
-            <div>
-              <label className="block mb-1 font-medium">
-                {lang === 'bn'
-                  ? 'প্রধান শিক্ষকের মোবাইল / WhatsApp (QR স্ক্যান এলার্ট)'
-                  : 'Head Teacher Phone / WhatsApp (QR Scan Alerts)'}
-              </label>
-              <input
-                type="tel"
-                value={form.headTeacherPhone || ''}
-                onChange={(e) => setForm({ ...form, headTeacherPhone: e.target.value })}
-                placeholder="+88017XXXXXXXX"
-                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-              />
-            </div>
-            <div>
-              <label className="block mb-1 font-medium">
-                {lang === 'bn'
-                  ? 'শিক্ষক ও কর্মচারী QR এলার্টের নির্ধারিত নম্বরসমূহ (কমা দিয়ে)'
-                  : 'Designated Staff QR Alert Numbers (comma-separated)'}
-              </label>
-              <input
-                value={form.staffAlertPhones || ''}
-                onChange={(e) => setForm({ ...form, staffAlertPhones: e.target.value })}
-                placeholder="+88017XXXXXXXX, +88018XXXXXXXX"
-                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
               />
             </div>
             <div>
@@ -3994,7 +2852,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             );
           })()}
 
-          {/* Notification Settings (WhatsApp + Facebook Messenger + Push Notification + Shared Message Templates) */}
+          {/* Notification Settings (Facebook Messenger + Push Notification + Shared Message Templates) */}
           <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
@@ -4002,45 +2860,25 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                 <div>
                   <h3 className="text-sm font-bold text-slate-900 dark:text-white">
                     {lang === 'bn'
-                      ? 'Notification Settings ও সকল মেসেজের নমুনা (WhatsApp, Messenger ও Push)'
-                      : 'Notification Settings & Message Templates (WhatsApp, Messenger & Push)'}
+                      ? 'Notification Settings ও সকল মেসেজের নমুনা (Messenger ও Push)'
+                      : 'Notification Settings & Message Templates (Messenger & Push)'}
                   </h3>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
                     {lang === 'bn'
-                      ? 'যে সকল চ্যানেল চালু (ON) থাকবে, নিচের তৈরি করা একই ফরম্যাটের মেসেজ একসাথে সবগুলোতে যাবে।'
-                      : 'Whichever channels are ON below will simultaneously receive the exact same formatted template alert.'}
+                      ? 'যে সকল চ্যানেল চালু (ON) থাকবে, নিচের তৈরি করা একই ফরম্যাটের মেসেজ Firestore এবং পুশ অ্যালার্টে পাঠানো হবে।'
+                      : 'Whichever channels are ON below will deliver the same formatted template alerts via Firestore and Push.'}
                   </p>
                 </div>
               </div>
             </div>
 
-            {/* 3 Channel ON/OFF Toggles */}
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {/* 2 Channel ON/OFF Toggles */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-2">
                 <div>
-                  <p className="font-bold text-slate-900 dark:text-white">WhatsApp</p>
+                  <p className="font-bold text-slate-900 dark:text-white">Facebook Messenger Link</p>
                   <p className="text-[11px] text-slate-500">
-                    {lang === 'bn' ? 'অভিভাবক ও শিক্ষক WhatsApp বার্তা' : 'Meta WhatsApp alerts'}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setForm((prev) => ({ ...prev, whatsappEnabled: !prev.whatsappEnabled }))}
-                  className={`px-3 py-1 rounded-md text-xs font-bold border transition-colors ${
-                    form.whatsappEnabled
-                      ? 'bg-emerald-900 text-white border-emerald-900'
-                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700'
-                  }`}
-                >
-                  {form.whatsappEnabled ? 'ON' : 'OFF'}
-                </button>
-              </div>
-
-              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-2">
-                <div>
-                  <p className="font-bold text-slate-900 dark:text-white">Facebook Messenger</p>
-                  <p className="text-[11px] text-slate-500">
-                    {lang === 'bn' ? 'কানেক্টেড Messenger-এ অটো মেসেজ' : 'Auto-send via Messenger Page'}
+                    {lang === 'bn' ? 'সেন্ট্রাল মেসেঞ্জার ও m.me সংযোগ' : 'Central Messenger & m.me deep link'}
                   </p>
                 </div>
                 <button
@@ -4060,9 +2898,9 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
 
               <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-2">
                 <div>
-                  <p className="font-bold text-slate-900 dark:text-white">Push Notification</p>
+                  <p className="font-bold text-slate-900 dark:text-white">Push Notification (FCM)</p>
                   <p className="text-[11px] text-slate-500">
-                    {lang === 'bn' ? 'ব্রাউজার বন্ধ থাকলেও অ্যালার্ট' : 'Browser & background push'}
+                    {lang === 'bn' ? 'ব্রাউজার বন্ধ থাকলেও ফায়ারবেস অ্যালার্ট' : 'Firebase Cloud Messaging push alerts'}
                   </p>
                 </div>
                 <button
@@ -4088,21 +2926,17 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                       ? 'Facebook Messenger Page কনফিগারেশন'
                       : 'Facebook Messenger Page Setup'}
                   </p>
-                  {canManageSystem && (
-                    <button
-                      type="button"
-                      onClick={() => setSubTab('integrations')}
-                      className="text-[11px] text-blue-700 dark:text-blue-400 hover:underline font-medium"
-                    >
-                      {lang === 'bn' ? 'Page Token সেট করুন →' : 'Set Page Token →'}
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => setSubTab('messenger')}
+                    className="text-[11px] text-blue-700 dark:text-blue-400 hover:underline font-medium"
+                  >
+                    {lang === 'bn' ? 'সংযোগ ও লগ দেখুন →' : 'View Links & Logs →'}
+                  </button>
                 </div>
                 <div>
                   <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
-                    {lang === 'bn'
-                      ? 'Facebook Page Username / m.me Link'
-                      : 'Facebook Page Username / m.me Link'}
+                    Facebook Page Username / m.me Link
                   </label>
                   <input
                     value={form.messengerPageUsername || ''}
@@ -4113,29 +2947,27 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                     className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono text-xs"
                   />
                   {cleanMessengerPageUsername(form.messengerPageUsername) && (
-                    <p className="mt-1 text-[11px] text-blue-700 dark:text-blue-400 font-mono">
-                      m.me/{cleanMessengerPageUsername(form.messengerPageUsername)}
-                    </p>
+                    <div className="mt-2 flex items-center justify-between gap-2 text-[11px]">
+                      <span className="text-blue-700 dark:text-blue-400 font-mono truncate">
+                        https://m.me/{cleanMessengerPageUsername(form.messengerPageUsername)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const url = `https://m.me/${cleanMessengerPageUsername(form.messengerPageUsername)}`;
+                          if (typeof window !== 'undefined' && navigator.clipboard) {
+                            void navigator.clipboard.writeText(url);
+                            setMessengerLinkCopied(true);
+                            setTimeout(() => setMessengerLinkCopied(false), 2000);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 shrink-0"
+                      >
+                        <Copy className="w-3 h-3" />
+                        <span>{messengerLinkCopied ? 'Copied' : 'Copy m.me'}</span>
+                      </button>
+                    </div>
                   )}
-                </div>
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-slate-500">
-                  <span className="truncate font-mono">
-                    Webhook: {typeof window !== 'undefined' ? `${window.location.origin}/api/webhooks/messenger` : '/api/webhooks/messenger'}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (typeof window !== 'undefined' && navigator.clipboard) {
-                        void navigator.clipboard.writeText(`${window.location.origin}/api/webhooks/messenger`);
-                        setWebhookCopied(true);
-                        setTimeout(() => setWebhookCopied(false), 2000);
-                      }
-                    }}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300"
-                  >
-                    <Copy className="w-3 h-3" />
-                    <span>{webhookCopied ? 'Copied' : 'Copy Webhook'}</span>
-                  </button>
                 </div>
               </div>
 
@@ -4143,12 +2975,12 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                 <div className="flex items-center justify-between gap-2">
                   <p className="font-bold text-slate-900 dark:text-white">
                     {lang === 'bn'
-                      ? 'Push Notification (Firebase / VAPID সেটিংস)'
-                      : 'Push Notification (Firebase / VAPID Config)'}
+                      ? 'Push Notification (Firebase FCM / VAPID সেটিংস)'
+                      : 'Push Notification (Firebase FCM / VAPID Config)'}
                   </p>
-                  {serverCapabilities.vapidPublicKey && (
+                  {form.pushConfig?.vapidKey && (
                     <span className="text-[10px] font-mono text-emerald-700 dark:text-emerald-400">
-                      Server Web Push Ready
+                      FCM VAPID Ready
                     </span>
                   )}
                 </div>
@@ -4183,7 +3015,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                   </div>
                   <div className="sm:col-span-2">
                     <label className="block mb-1 text-[11px] font-medium">
-                      VAPID Public Key (vapidKey)
+                      FCM Web Push Certificate Key (vapidKey)
                     </label>
                     <input
                       value={form.pushConfig?.vapidKey || ''}
@@ -4193,11 +3025,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                           pushConfig: { ...(prev.pushConfig || {}), vapidKey: e.target.value },
                         }))
                       }
-                      placeholder={
-                        serverCapabilities.vapidPublicKey
-                          ? `Optional (Server Key Ready: ${serverCapabilities.vapidPublicKey.slice(0, 18)}...)`
-                          : 'BEl62i...'
-                      }
+                      placeholder="BEl62i..."
                       className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono text-[11px]"
                     />
                   </div>
@@ -4246,7 +3074,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                 <div>
                   <h4 className="text-xs font-bold text-slate-900 dark:text-white">
                     {lang === 'bn'
-                      ? 'সকল প্রকার মেসেজের নমুনা (WhatsApp / Messenger / Push)'
+                      ? 'সকল প্রকার মেসেজের নমুনা (Central Messenger & Push)'
                       : 'Shared Message Templates (All Channels)'}
                   </h4>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
@@ -4258,23 +3086,23 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 {(() => {
-                  const allDisabled = WHATSAPP_TEMPLATE_META.every(
-                    (m) => Boolean(form.whatsappTemplatesDisabled?.[m.key])
+                  const allDisabled = MESSAGE_TEMPLATE_META.every(
+                    (m) => Boolean(form.messageTemplatesDisabled?.[m.key])
                   );
                   return (
                     <button
                       type="button"
                       onClick={() => {
-                        const nextDisabled: Partial<Record<keyof WhatsAppTemplates, boolean>> = {};
+                        const nextDisabled: Partial<Record<keyof MessageTemplates, boolean>> = {};
                         if (!allDisabled) {
-                          WHATSAPP_TEMPLATE_META.forEach((m) => {
+                          MESSAGE_TEMPLATE_META.forEach((m) => {
                             nextDisabled[m.key] = true;
                           });
                         }
                         setForm((prev) => ({
                           ...prev,
-                          whatsappEnabled: allDisabled ? true : prev.whatsappEnabled,
-                          whatsappTemplatesDisabled: nextDisabled,
+                          pushEnabled: allDisabled ? true : prev.pushEnabled,
+                          messageTemplatesDisabled: nextDisabled,
                         }));
                       }}
                       className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors ${
@@ -4300,7 +3128,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                   onClick={() =>
                     setForm((prev) => ({
                       ...prev,
-                      whatsappTemplates: { ...DEFAULT_WHATSAPP_TEMPLATES },
+                      messageTemplates: { ...DEFAULT_MESSAGE_TEMPLATES },
                     }))
                   }
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
@@ -4312,10 +3140,10 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              {WHATSAPP_TEMPLATE_META.map((meta) => {
+              {MESSAGE_TEMPLATE_META.map((meta) => {
                 const currentVal =
-                  form.whatsappTemplates?.[meta.key] ?? DEFAULT_WHATSAPP_TEMPLATES[meta.key];
-                const isDisabled = Boolean(form.whatsappTemplatesDisabled?.[meta.key]);
+                  form.messageTemplates?.[meta.key] ?? DEFAULT_MESSAGE_TEMPLATES[meta.key];
+                const isDisabled = Boolean(form.messageTemplatesDisabled?.[meta.key]);
                 return (
                   <div
                     key={meta.key}
@@ -4334,10 +3162,10 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                           type="button"
                           onClick={() =>
                             setForm((prev) => {
-                              const nextDisabled = { ...(prev.whatsappTemplatesDisabled || {}) };
+                              const nextDisabled = { ...(prev.messageTemplatesDisabled || {}) };
                               if (isDisabled) delete nextDisabled[meta.key];
                               else nextDisabled[meta.key] = true;
-                              return { ...prev, whatsappTemplatesDisabled: nextDisabled };
+                              return { ...prev, messageTemplatesDisabled: nextDisabled };
                             })
                           }
                           className={`px-2.5 py-0.5 rounded-md border text-[11px] font-semibold transition-colors ${
@@ -4359,9 +3187,9 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                           onClick={() =>
                             setForm((prev) => ({
                               ...prev,
-                              whatsappTemplates: {
-                                ...(prev.whatsappTemplates || {}),
-                                [meta.key]: DEFAULT_WHATSAPP_TEMPLATES[meta.key],
+                              messageTemplates: {
+                                ...(prev.messageTemplates || {}),
+                                [meta.key]: DEFAULT_MESSAGE_TEMPLATES[meta.key],
                               },
                             }))
                           }
@@ -4374,8 +3202,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                     {isDisabled && (
                       <p className="text-[11px] font-medium text-rose-700 dark:text-rose-400">
                         {lang === 'bn'
-                          ? 'এই মেসেজ ব্যবস্থাটি বর্তমানে বন্ধ রাখা হয়েছে — স্বয়ংক্রিয়ভাবে কোনো WhatsApp বার্তা যাবে না।'
-                          : 'This template alert is currently paused and will not dispatch WhatsApp messages.'}
+                          ? 'এই মেসেজ ব্যবস্থাটি বর্তমানে বন্ধ রাখা হয়েছে — স্বয়ংক্রিয়ভাবে কোনো অ্যালার্ট পাঠানো হবে না।'
+                          : 'This template alert is currently paused and will not dispatch notifications.'}
                       </p>
                     )}
                     <textarea
@@ -4385,8 +3213,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                       onChange={(e) =>
                         setForm((prev) => ({
                           ...prev,
-                          whatsappTemplates: {
-                            ...(prev.whatsappTemplates || {}),
+                          messageTemplates: {
+                            ...(prev.messageTemplates || {}),
                             [meta.key]: e.target.value,
                           },
                         }))
@@ -4401,11 +3229,11 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                           onClick={() =>
                             setForm((prev) => ({
                               ...prev,
-                              whatsappTemplates: {
-                                ...(prev.whatsappTemplates || {}),
+                              messageTemplates: {
+                                ...(prev.messageTemplates || {}),
                                 [meta.key]: `${
-                                  prev.whatsappTemplates?.[meta.key] ??
-                                  DEFAULT_WHATSAPP_TEMPLATES[meta.key]
+                                  prev.messageTemplates?.[meta.key] ??
+                                  DEFAULT_MESSAGE_TEMPLATES[meta.key]
                                 } ${ph}`.trim(),
                               },
                             }))
@@ -4427,13 +3255,13 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             <label className="flex items-center gap-2 text-slate-700 dark:text-slate-300">
               <input
                 type="checkbox"
-                checked={Boolean(form.whatsappEnabled)}
-                onChange={(e) => setForm({ ...form, whatsappEnabled: e.target.checked })}
+                checked={Boolean(form.pushEnabled)}
+                onChange={(e) => setForm({ ...form, pushEnabled: e.target.checked })}
               />
               <span>
                 {lang === 'bn'
-                  ? 'উপস্থিতি ও মূল্যায়নের জন্য MASSEGE QUEUE সক্রিয় রাখুন'
-                  : 'Enable MASSEGE QUEUE Notifications'}
+                  ? 'উপস্থিতি ও মূল্যায়নের জন্য FCM Push ও মেসেজ কিউ সক্রিয় রাখুন'
+                  : 'Enable FCM Push & Message Queue Notifications'}
               </span>
             </label>
 
@@ -4473,51 +3301,56 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                 <KeyRound className="w-4 h-4 text-emerald-800 dark:text-emerald-400" />
                 <span>
                   {lang === 'bn'
-                    ? 'Cloudinary ও WhatsApp Cloud API কনফিগারেশন (শুধুমাত্র Super Admin)'
-                    : 'Cloudinary & WhatsApp Cloud API Configuration (Super Admin Only)'}
+                    ? 'Cloudinary ও FCM Push ইন্টিগ্রেশন কনফিগারেশন (শুধুমাত্র Super Admin)'
+                    : 'Cloudinary & FCM Push Integration Configuration (Super Admin Only)'}
                 </span>
               </h2>
               <p className="text-slate-500 dark:text-slate-400">
                 {lang === 'bn'
-                  ? 'সকল গোপন Secret ও Token সার্ভারে এনক্রিপ্টেড অবস্থায় অথবা Cloudflare Variables & Secrets-এ সংরক্ষিত হতে পারে; ব্রাউজারে বা পাবলিক ডেটাবেসে সংরক্ষণ করা হয় না।'
-                  : 'Secrets and tokens can be configured via Cloudflare Variables & Secrets or saved AES-256-GCM encrypted on the server.'}
+                  ? 'স্ট্যাটিক Cloudflare Pages হোস্টিংয়ের জন্য সরাসরি ব্রাউজার-ভিত্তিক Cloudinary (Unsigned Preset) ও Firebase Cloud Messaging (FCM) সেটিংস Firestore-এ সংরক্ষিত হয়।'
+                  : 'For static Cloudflare Pages hosting, client-side Cloudinary (Unsigned Preset) and Firebase Cloud Messaging (FCM) configuration is stored securely in Firestore.'}
               </p>
             </div>
-            {integrationsLoading && <span className="text-slate-500">Loading...</span>}
           </div>
 
           <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="font-bold text-slate-900 dark:text-slate-100">
                 {lang === 'bn'
-                  ? 'Cloudflare Pages → Environment Variables, Secrets ও KV Status'
-                  : 'Cloudflare Pages → Environment Variables, Secrets & KV Binding Status'}
+                  ? 'স্ট্যাটিক বিল্ড ও ক্লাউড ইন্টিগ্রেশন স্ট্যাটাস'
+                  : 'Static Build & Cloud Integration Checklist'}
               </div>
               <span
                 className={`px-2 py-0.5 rounded font-mono text-[11px] font-semibold ${
-                  cloudflareEnvInfo?.kvBound
+                  isFirebaseConfigured
                     ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
                     : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
                 }`}
               >
-                SCHOOL_KV: {cloudflareEnvInfo?.kvBound ? 'Bound' : 'Not Bound'}
+                Firebase: {isFirebaseConfigured ? 'Connected' : 'Setup Required'}
               </span>
             </div>
             <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
               {lang === 'bn'
-                ? 'SUPER_ADMIN_EMAIL ও CLOUDINARY_API_SECRET সহ গুরুত্বপূর্ণ গোপন তথ্য Cloudflare Pages → Settings → Environment variables / Secrets-এ সেট করুন। নিচের চেকলিস্টে বর্তমান সার্ভার স্ট্যাটাস দেখা যাচ্ছে:'
-                : 'Configure SUPER_ADMIN_EMAIL, CLOUDINARY_API_SECRET, and bindings in Cloudflare Pages → Settings → Environment variables & Bindings. Live server checklist:'}
+                ? 'বিল্ড এনভায়রনমেন্ট ও Firestore সেটিংস থেকে প্রাপ্ত বর্তমান কনফিগারেশন স্ট্যাটাস:'
+                : 'Live integration readiness resolved from build environment variables and Firestore settings:'}
             </p>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 font-mono text-[11px]">
               {[
-                ['SUPER_ADMIN_EMAIL (Secret)', cloudflareEnvInfo?.secrets?.SUPER_ADMIN_EMAIL ?? serverCapabilities.superAdminConfigured],
-                ['SCHOOL_KV (KV Binding)', cloudflareEnvInfo?.bindings?.SCHOOL_KV ?? serverCapabilities.kvBound],
-                ['FIREBASE_CONFIG_JSON (Var)', cloudflareEnvInfo?.vars?.FIREBASE_CONFIG_JSON ?? serverCapabilities.envSources?.firebase],
-                ['CLOUDINARY_CLOUD_NAME (Var)', cloudflareEnvInfo?.vars?.CLOUDINARY_CLOUD_NAME ?? Boolean(integForm.cloudinaryCloudName)],
-                ['CLOUDINARY_API_KEY (Var)', cloudflareEnvInfo?.vars?.CLOUDINARY_API_KEY ?? Boolean(integForm.cloudinaryApiKey)],
-                ['CLOUDINARY_API_SECRET (Secret)', cloudflareEnvInfo?.secrets?.CLOUDINARY_API_SECRET],
-                ['CONFIG_ENCRYPTION_KEY (Secret)', cloudflareEnvInfo?.secrets?.CONFIG_ENCRYPTION_KEY],
-                ['FIREBASE_SERVICE_ACCOUNT_JSON (Secret)', cloudflareEnvInfo?.secrets?.FIREBASE_SERVICE_ACCOUNT_JSON],
+                ['Firebase Configured', isFirebaseConfigured],
+                ['Firebase Source (Env / Override)', activeFirebaseSource !== 'setup_required'],
+                [
+                  'Cloudinary Unsigned Preset',
+                  Boolean(integForm.cloudinaryCloudName.trim() && integForm.cloudinaryUploadPreset.trim()),
+                ],
+                ['Cloudinary Signed API Route', serverCapabilities.cloudinarySignedReady],
+                [
+                  'FCM Push Config Ready',
+                  Boolean(
+                    form.pushConfig?.apiKey && form.pushConfig?.projectId && form.pushConfig?.vapidKey
+                  ) || Boolean(serverCapabilities.pushReady),
+                ],
+                ['Super Admin Env Set', Boolean(serverCapabilities.superAdminConfigured)],
               ].map(([name, ok]) => (
                 <div
                   key={String(name)}
@@ -4536,17 +3369,17 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             </div>
           </div>
 
-          {/* Cloudinary Fields */}
+          {/* Cloudinary Public Credentials */}
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
-                  Cloudinary Credentials
+                  Cloudinary Public Credentials (Direct Upload)
                 </h3>
                 <p className="text-[11px] text-slate-500 mt-0.5">
                   {lang === 'bn'
-                    ? `API Secret উৎস: ${cloudinaryApiSecretSource === 'cloudflare_secret' ? 'Cloudflare Secret (সুরক্ষিত)' : cloudinaryApiSecretSource === 'kv_encrypted' ? 'KV Encrypted' : 'সেট করা হয়নি'}`
-                    : `API Secret source: ${cloudinaryApiSecretSource === 'cloudflare_secret' ? 'Cloudflare Secret (Recommended)' : cloudinaryApiSecretSource === 'kv_encrypted' ? 'KV Encrypted' : 'Not Set'}`}
+                    ? 'ছবি ও PDF সরাসরি Cloudinary-তে আপলোড করতে Cloud Name ও Unsigned Upload Preset দিন।'
+                    : 'Enter your Cloudinary Cloud Name and Unsigned Upload Preset for direct browser media uploads.'}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -4608,69 +3441,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
               </div>
 
               <div>
-                <label className="block mb-1 font-medium font-mono">VITE_CLOUDINARY_CLOUD_NAME</label>
-                <input
-                  value={integForm.viteCloudinaryCloudName}
-                  onChange={(e) =>
-                    setIntegForm({ ...integForm, viteCloudinaryCloudName: e.target.value })
-                  }
-                  placeholder="e.g. your_cloud_name"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                />
-              </div>
-
-              <div>
-                <label className="block mb-1 font-medium font-mono">CLOUDINARY_API_KEY</label>
-                <input
-                  value={integForm.cloudinaryApiKey}
-                  onChange={(e) =>
-                    setIntegForm({ ...integForm, cloudinaryApiKey: e.target.value })
-                  }
-                  placeholder="e.g. 123456789012345"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                />
-              </div>
-
-              <div>
                 <label className="block mb-1 font-medium font-mono">
-                  CLOUDINARY_API_SECRET{' '}
-                  {integForm.hasCloudinaryApiSecret && (
-                    <span className="text-emerald-700 dark:text-emerald-400">
-                      (Saved: {integForm.cloudinaryApiSecretMasked})
-                    </span>
-                  )}
-                </label>
-                <div className="relative">
-                  <input
-                    type={showCloudinarySecret ? 'text' : 'password'}
-                    value={integForm.cloudinaryApiSecret}
-                    onChange={(e) =>
-                      setIntegForm({ ...integForm, cloudinaryApiSecret: e.target.value })
-                    }
-                    placeholder={
-                      integForm.hasCloudinaryApiSecret
-                        ? 'Leave blank to keep existing secret'
-                        : 'Set in Cloudflare Secrets (preferred) or enter here'
-                    }
-                    className="w-full pl-3 pr-9 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowCloudinarySecret((v) => !v)}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
-                  >
-                    {showCloudinarySecret ? (
-                      <EyeOff className="w-4 h-4" />
-                    ) : (
-                      <Eye className="w-4 h-4" />
-                    )}
-                  </button>
-                </div>
-              </div>
-
-              <div className="sm:col-span-2">
-                <label className="block mb-1 font-medium font-mono">
-                  CLOUDINARY_UPLOAD_PRESET (Optional Unsigned Preset)
+                  CLOUDINARY_UPLOAD_PRESET (Unsigned Preset)
                 </label>
                 <input
                   value={integForm.cloudinaryUploadPreset}
@@ -4684,264 +3456,31 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             </div>
           </div>
 
-          {/* WhatsApp Fields */}
-          <div className="space-y-4 pt-4 border-t border-slate-200 dark:border-slate-800">
-            <div className="flex items-center justify-between">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
-                Meta WhatsApp Business Cloud API
-              </h3>
-              <span className="font-mono text-[11px] text-emerald-800 dark:text-emerald-400">
-                Dispatch Status: {serverCapabilities.whatsappReady ? 'Connected' : 'Pending'}
-              </span>
+          {/* FCM Push Quick Status Card */}
+          <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 font-bold text-slate-900 dark:text-slate-100">
+                <Bell className="w-4 h-4 text-violet-700 dark:text-violet-400" />
+                <span>
+                  {lang === 'bn'
+                    ? 'Firebase Cloud Messaging (FCM) Push অবস্থা'
+                    : 'Firebase Cloud Messaging (FCM) Push Status'}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-500">
+                Push Enabled: <strong>{form.pushEnabled ? 'ON' : 'OFF'}</strong> · VAPID Key:{' '}
+                <strong className="font-mono">
+                  {form.pushConfig?.vapidKey ? `${form.pushConfig.vapidKey.slice(0, 10)}••` : 'Unset'}
+                </strong>
+              </p>
             </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label className="block mb-1 font-medium font-mono">WHATSAPP_PHONE_NUMBER_ID</label>
-                <input
-                  value={integForm.whatsappPhoneNumberId}
-                  onChange={(e) =>
-                    setIntegForm({ ...integForm, whatsappPhoneNumberId: e.target.value })
-                  }
-                  placeholder="e.g. 109283746512345"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                />
-              </div>
-
-              <div>
-                <label className="block mb-1 font-medium font-mono">
-                  WHATSAPP_CLOUD_TOKEN{' '}
-                  {integForm.hasWhatsappCloudToken && (
-                    <span className="text-emerald-700 dark:text-emerald-400">
-                      (Saved: {integForm.whatsappCloudTokenMasked})
-                    </span>
-                  )}
-                </label>
-                <div className="relative">
-                  <input
-                    type={showWhatsappToken ? 'text' : 'password'}
-                    value={integForm.whatsappCloudToken}
-                    onChange={(e) =>
-                      setIntegForm({ ...integForm, whatsappCloudToken: e.target.value })
-                    }
-                    placeholder={
-                      integForm.hasWhatsappCloudToken
-                        ? 'Leave blank to keep existing token'
-                        : 'EAAG...'
-                    }
-                    className="w-full pl-3 pr-9 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowWhatsappToken((v) => !v)}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
-                  >
-                    {showWhatsappToken ? (
-                      <EyeOff className="w-4 h-4" />
-                    ) : (
-                      <Eye className="w-4 h-4" />
-                    )}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Messenger & Push Server Secrets */}
-          <div className="space-y-4 pt-4 border-t border-slate-200 dark:border-slate-800">
-            <div className="flex items-center justify-between">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
-                Facebook Messenger &amp; Push Notification Server Keys
-              </h3>
-              <span className="font-mono text-[11px] text-emerald-800 dark:text-emerald-400">
-                Messenger: {serverCapabilities.messengerReady ? 'Token Saved' : 'Pending'} | Push:{' '}
-                {serverCapabilities.pushReady ? 'Ready' : 'Auto-Generating'}
-              </span>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label className="block mb-1 font-medium font-mono">
-                  PAGE_ID / MESSENGER_PAGE_ID
-                </label>
-                <input
-                  value={integForm.messengerPageId}
-                  onChange={(e) =>
-                    setIntegForm({ ...integForm, messengerPageId: e.target.value })
-                  }
-                  placeholder="e.g. 123456789012345"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                />
-              </div>
-
-              <div>
-                <label className="block mb-1 font-medium font-mono">VERIFY_TOKEN / MESSENGER_VERIFY_TOKEN</label>
-                <input
-                  value={integForm.messengerVerifyToken}
-                  onChange={(e) =>
-                    setIntegForm({ ...integForm, messengerVerifyToken: e.target.value })
-                  }
-                  placeholder="your_messenger_verify_token"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                />
-              </div>
-
-              <div>
-                <label className="block mb-1 font-medium font-mono">
-                  PAGE_ACCESS_TOKEN{' '}
-                  {integForm.hasMessengerPageAccessToken && (
-                    <span className="text-emerald-700 dark:text-emerald-400">
-                      (Saved: {integForm.messengerPageAccessTokenMasked})
-                    </span>
-                  )}
-                </label>
-                <div className="relative">
-                  <input
-                    type={showMessengerToken ? 'text' : 'password'}
-                    value={integForm.messengerPageAccessToken}
-                    onChange={(e) =>
-                      setIntegForm({ ...integForm, messengerPageAccessToken: e.target.value })
-                    }
-                    placeholder={
-                      integForm.hasMessengerPageAccessToken
-                        ? 'Leave blank to keep existing Page Token'
-                        : 'EAA...'
-                    }
-                    className="w-full pl-3 pr-9 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowMessengerToken((v) => !v)}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
-                  >
-                    {showMessengerToken ? (
-                      <EyeOff className="w-4 h-4" />
-                    ) : (
-                      <Eye className="w-4 h-4" />
-                    )}
-                  </button>
-                </div>
-              </div>
-
-              <div>
-                <label className="block mb-1 font-medium font-mono">
-                  APP_SECRET (Webhook Signature Verify){' '}
-                  {integForm.hasMessengerAppSecret && (
-                    <span className="text-emerald-700 dark:text-emerald-400">
-                      (Saved: {integForm.messengerAppSecretMasked})
-                    </span>
-                  )}
-                </label>
-                <div className="relative">
-                  <input
-                    type={showMessengerAppSecret ? 'text' : 'password'}
-                    value={integForm.messengerAppSecret}
-                    onChange={(e) =>
-                      setIntegForm({ ...integForm, messengerAppSecret: e.target.value })
-                    }
-                    placeholder={
-                      integForm.hasMessengerAppSecret
-                        ? 'Leave blank to keep existing App Secret'
-                        : 'Meta App Secret (32-char hex)'
-                    }
-                    className="w-full pl-3 pr-9 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowMessengerAppSecret((v) => !v)}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
-                  >
-                    {showMessengerAppSecret ? (
-                      <EyeOff className="w-4 h-4" />
-                    ) : (
-                      <Eye className="w-4 h-4" />
-                    )}
-                  </button>
-                </div>
-              </div>
-
-              <div>
-                <label className="block mb-1 font-medium font-mono">
-                  VAPID_PUBLIC_KEY (Web Push)
-                </label>
-                <input
-                  value={integForm.vapidPublicKey}
-                  onChange={(e) => setIntegForm({ ...integForm, vapidPublicKey: e.target.value })}
-                  placeholder="Auto-generated by server if blank"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                />
-              </div>
-
-              <div>
-                <label className="block mb-1 font-medium font-mono">
-                  VAPID_PRIVATE_KEY{' '}
-                  {integForm.hasVapidPrivateKey && (
-                    <span className="text-emerald-700 dark:text-emerald-400">
-                      (Saved: {integForm.vapidPrivateKeyMasked})
-                    </span>
-                  )}
-                </label>
-                <div className="relative">
-                  <input
-                    type={showVapidPrivate ? 'text' : 'password'}
-                    value={integForm.vapidPrivateKey}
-                    onChange={(e) =>
-                      setIntegForm({ ...integForm, vapidPrivateKey: e.target.value })
-                    }
-                    placeholder={
-                      integForm.hasVapidPrivateKey
-                        ? 'Leave blank to keep existing key'
-                        : 'Optional custom VAPID private key'
-                    }
-                    className="w-full pl-3 pr-9 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowVapidPrivate((v) => !v)}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
-                  >
-                    {showVapidPrivate ? (
-                      <EyeOff className="w-4 h-4" />
-                    ) : (
-                      <Eye className="w-4 h-4" />
-                    )}
-                  </button>
-                </div>
-              </div>
-
-              <div className="sm:col-span-2">
-                <label className="block mb-1 font-medium font-mono">
-                  FCM_SERVER_KEY (Optional Firebase Legacy Push Key){' '}
-                  {integForm.hasFcmServerKey && (
-                    <span className="text-emerald-700 dark:text-emerald-400">
-                      (Saved: {integForm.fcmServerKeyMasked})
-                    </span>
-                  )}
-                </label>
-                <div className="relative">
-                  <input
-                    type={showFcmKey ? 'text' : 'password'}
-                    value={integForm.fcmServerKey}
-                    onChange={(e) =>
-                      setIntegForm({ ...integForm, fcmServerKey: e.target.value })
-                    }
-                    placeholder={
-                      integForm.hasFcmServerKey
-                        ? 'Leave blank to keep existing FCM server key'
-                        : 'Optional (Standard Web Push works automatically without this)'
-                    }
-                    className="w-full pl-3 pr-9 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowFcmKey((v) => !v)}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
-                  >
-                    {showFcmKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </div>
-            </div>
+            <button
+              type="button"
+              onClick={() => setSubTab('general')}
+              className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              {lang === 'bn' ? 'স্কুল প্রোফাইলে FCM সম্পাদনা →' : 'Edit FCM Config in School Profile →'}
+            </button>
           </div>
 
           <button
@@ -4953,8 +3492,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             {saving
               ? '...'
               : lang === 'bn'
-                ? 'সকল কী ও সেটিংস সংরক্ষণ করুন'
-                : 'Save All Integration Keys'}
+                ? 'ইন্টিগ্রেশন সেটিংস সংরক্ষণ করুন'
+                : 'Save Integration Settings'}
           </button>
         </form>
       )}
@@ -4977,29 +3516,29 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                 </h2>
                 <p className="text-slate-500 dark:text-slate-400">
                   {lang === 'bn'
-                    ? 'পরিবর্তন শুধুমাত্র এনক্রিপ্টেড Cloudflare SCHOOL_KV বা Cloudflare Variables-এ থাকে — GitHub রিপোজিটরিতে কখনোই প্রকাশ হয় না। সংরক্ষণের আগে Super Admin পাসওয়ার্ড যাচাই বাধ্যতামূলক।'
-                    : 'Runtime changes stay strictly inside server-side SCHOOL_KV or Cloudflare Variables — never written to GitHub. Super Admin password re-verification is required before applying changes.'}
+                    ? 'পরিবর্তন ব্রাউজার ওভাররাইড (localStorage) অথবা বিল্ড-টাইম Environment Variables-এ থাকে — GitHub রিপোজিটরিতে কখনোই লেখা হয় না। সংরক্ষণের আগে Super Admin পাসওয়ার্ড যাচাই বাধ্যতামূলক।'
+                    : 'Runtime overrides stay locally in the browser or build Environment Variables — never written to GitHub. Super Admin password re-verification is required before applying changes.'}
                 </p>
               </div>
               <span className="font-mono text-[11px] text-emerald-800 dark:text-emerald-400 shrink-0">
                 Mode:{' '}
                 {activeFirebaseSource === 'ui_override'
-                  ? 'SCHOOL_KV Custom Override'
+                  ? 'Browser Override'
                   : activeFirebaseSource === 'env' && isFirebaseConfigured
-                    ? 'Cloudflare Env Config'
+                    ? 'Environment Config'
                     : 'Setup Required'}
               </span>
             </div>
 
-            {/* Security & Cloudflare Env Readiness Card */}
+            {/* Security & Env Readiness Card */}
             <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
                   <Lock className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
                   <span>
                     {lang === 'bn'
-                      ? 'GitHub সুরক্ষা ও Cloudflare Variables/Secrets অবস্থা'
-                      : 'GitHub Secret-Free Guard & Cloudflare Variables Status'}
+                      ? 'GitHub সুরক্ষা ও Environment Config অবস্থা'
+                      : 'GitHub Secret-Free Guard & Environment Config Status'}
                   </span>
                 </div>
                 <button
@@ -5018,8 +3557,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                         ? 'JSON কপি হয়েছে'
                         : 'Copied JSON'
                       : lang === 'bn'
-                        ? 'Cloudflare FIREBASE_CONFIG_JSON কপি করুন'
-                        : 'Copy FIREBASE_CONFIG_JSON'}
+                        ? 'Firebase Config JSON কপি করুন'
+                        : 'Copy Firebase Config JSON'}
                   </span>
                 </button>
               </div>
@@ -5032,28 +3571,31 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                   </div>
                 </div>
                 <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                  <div className="text-slate-500">Cloudflare Env Fallback</div>
+                  <div className="text-slate-500">Active Project ID</div>
                   <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
-                    {fbAdminMeta?.envConfigured
-                      ? fbAdminMeta.envProjectId
-                      : fbAdminLoading
-                        ? '...'
-                        : lang === 'bn'
-                          ? 'সেট করা নেই'
-                          : 'Not Set'}
+                    {isFirebaseConfigured && activeFirebaseConfig.projectId
+                      ? activeFirebaseConfig.projectId
+                      : lang === 'bn'
+                        ? 'সেট করা নেই'
+                        : 'Not Set'}
                   </div>
                 </div>
                 <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                  <div className="text-slate-500">SCHOOL_KV / Encryption</div>
+                  <div className="text-slate-500">Config Source</div>
                   <div className="font-semibold text-slate-900 dark:text-slate-100">
-                    {fbAdminMeta?.kvBound ? 'KV Bound' : 'Server Runtime'}{' '}
-                    {fbAdminMeta?.hasConfigEncryptionKey ? '· AES Key Set' : ''}
+                    {activeFirebaseSource === 'ui_override'
+                      ? 'Browser Override'
+                      : activeFirebaseSource === 'env'
+                        ? 'Environment Config'
+                        : 'Not Set'}
                   </div>
                 </div>
                 <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
                   <div className="text-slate-500">Active Key / Re-Auth</div>
                   <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
-                    {fbAdminMeta?.activeMaskedApiKey || '••••'}{' '}
+                    {activeFirebaseConfig.apiKey
+                      ? `${activeFirebaseConfig.apiKey.slice(0, 6)}••••`
+                      : '••••'}{' '}
                     {lang === 'bn' ? '· পাসওয়ার্ড সুরক্ষিত' : '· Password Protected'}
                   </div>
                 </div>
@@ -5061,8 +3603,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
 
               <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
                 {lang === 'bn'
-                  ? 'অগ্রাধিকার ক্রম: ১) SCHOOL_KV Override → ২) Cloudflare FIREBASE_CONFIG_JSON → ৩) Setup Required। কোনো পরিবর্তন ভুল হলে নিচের Rollback তালিকা থেকে অথবা লগইন পর্দার Emergency Rollback দিয়ে আগের অবস্থায় ফিরতে পারবেন।'
-                  : 'Precedence: 1) SCHOOL_KV override → 2) Cloudflare FIREBASE_CONFIG_JSON → 3) Setup Required. If a wrong config is ever saved, restore from Rollback History below or use Emergency Rollback on the Login modal.'}
+                  ? 'অগ্রাধিকার ক্রম: ১) Browser Override (localStorage) → ২) Environment Config → ৩) Setup Required। কোনো পরিবর্তন ভুল হলে নিচের Rollback তালিকা থেকে আগের অবস্থায় ফিরতে পারবেন।'
+                  : 'Precedence: 1) Browser Override (localStorage) → 2) Environment Config → 3) Setup Required. If a wrong config is ever saved, restore from Rollback History below.'}
               </p>
             </div>
 
@@ -5241,13 +3783,9 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
 
             {fbHistory.length === 0 ? (
               <div className="p-4 rounded-lg bg-slate-50 dark:bg-slate-950/50 text-slate-500 text-center">
-                {fbAdminLoading
-                  ? lang === 'bn'
-                    ? 'ব্যাকআপ তালিকা লোড হচ্ছে...'
-                    : 'Loading configuration snapshots...'
-                  : lang === 'bn'
-                    ? 'এখনো কোনো পূর্ববর্তী কনফিগারেশন ব্যাকআপ তৈরি হয়নি। প্রথম পরিবর্তনের সময় স্বয়ংক্রিয়ভাবে ব্যাকআপ সংরক্ষিত হবে।'
-                    : 'No previous snapshots recorded yet. A backup is saved automatically before every Firebase change.'}
+                {lang === 'bn'
+                  ? 'এখনো কোনো পূর্ববর্তী কনফিগারেশন ব্যাকআপ তৈরি হয়নি। প্রথম পরিবর্তনের সময় স্বয়ংক্রিয়ভাবে ব্যাকআপ সংরক্ষিত হবে।'
+                  : 'No previous snapshots recorded yet. A backup is saved automatically before every Firebase change.'}
               </div>
             ) : (
               <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
@@ -5293,94 +3831,94 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             )}
           </div>
 
-          {/* Server-side Persistent Configuration Audit Log */}
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden text-xs">
-            <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-bold text-slate-950 dark:text-white flex items-center gap-2">
-                  <Activity className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
-                  <span>
-                    {lang === 'bn'
-                      ? 'Firebase ও কনফিগারেশন পরিবর্তনের অডিট লগ'
-                      : 'Configuration Change & Security Audit Log'}
+          {/* Firestore Persistent Configuration Audit Log */}
+          {(() => {
+            const firebaseAuditLogs = auditLogs.filter((l) => l.module === 'firebase_config');
+            return (
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden text-xs">
+                <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-950 dark:text-white flex items-center gap-2">
+                      <Activity className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
+                      <span>
+                        {lang === 'bn'
+                          ? 'Firebase কনফিগারেশন পরিবর্তনের অডিট লগ'
+                          : 'Firebase Configuration Audit Log'}
+                      </span>
+                    </h3>
+                    <p className="text-slate-500 dark:text-slate-400 mt-0.5">
+                      {lang === 'bn'
+                        ? 'Firebase প্রজেক্ট পরিবর্তন ও Rollback ইতিহাস Firestore-এ সংরক্ষিত রয়েছে।'
+                        : 'Firestore audit trail of Firebase project switches and rollbacks.'}
+                    </p>
+                  </div>
+                  <span className="font-mono text-[11px] text-slate-500">
+                    {firebaseAuditLogs.length} {lang === 'bn' ? 'টি রেকর্ড' : 'entries'}
                   </span>
-                </h3>
-                <p className="text-slate-500 dark:text-slate-400 mt-0.5">
-                  {lang === 'bn'
-                    ? 'Firebase প্রজেক্ট পরিবর্তন হলেও এই সার্ভার অডিট লগ এনক্রিপ্টেড অবস্থায় সংরক্ষিত থাকে।'
-                    : 'Encrypted server-side log persisted across Firebase project switches and failed password re-verifications.'}
-                </p>
-              </div>
-              <span className="font-mono text-[11px] text-slate-500">
-                {serverConfigAuditLogs.length} {lang === 'bn' ? 'টি রেকর্ড' : 'entries'}
-              </span>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[640px] text-left">
-                <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
-                  <tr>
-                    <th className="py-2.5 px-4 font-medium">Time</th>
-                    <th className="py-2.5 px-4 font-medium">Action</th>
-                    <th className="py-2.5 px-4 font-medium">Summary</th>
-                    <th className="py-2.5 px-4 font-medium">Actor</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {serverConfigAuditLogs.map((entry) => {
-                    const isAlert =
-                      entry.action.includes('FAILED') || entry.action.includes('REJECTED');
-                    return (
-                      <tr key={entry.id}>
-                        <td className="py-2.5 px-4 font-mono text-[11px] text-slate-500 whitespace-nowrap">
-                          {entry.createdAt ? new Date(entry.createdAt).toLocaleString() : '—'}
-                        </td>
-                        <td
-                          className={`py-2.5 px-4 font-mono font-semibold whitespace-nowrap ${
-                            isAlert
-                              ? 'text-rose-700 dark:text-rose-400'
-                              : 'text-emerald-800 dark:text-emerald-400'
-                          }`}
-                        >
-                          {entry.action}
-                        </td>
-                        <td className="py-2.5 px-4">{entry.summary}</td>
-                        <td className="py-2.5 px-4 font-mono text-[11px] text-slate-500">
-                          {entry.actorEmail || entry.actorUid || 'System'}
-                        </td>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[640px] text-left">
+                    <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                      <tr>
+                        <th className="py-2.5 px-4 font-medium">Time</th>
+                        <th className="py-2.5 px-4 font-medium">Action</th>
+                        <th className="py-2.5 px-4 font-medium">Summary</th>
+                        <th className="py-2.5 px-4 font-medium">Actor</th>
                       </tr>
-                    );
-                  })}
-                  {serverConfigAuditLogs.length === 0 && (
-                    <tr>
-                      <td colSpan={4} className="py-8 text-center text-slate-500">
-                        {fbAdminLoading
-                          ? lang === 'bn'
-                            ? 'অডিট লগ লোড হচ্ছে...'
-                            : 'Loading configuration audit logs...'
-                          : lang === 'bn'
-                            ? 'এখনো কোনো কনফিগারেশন পরিবর্তনের অডিট লগ নেই।'
-                            : 'No configuration audit logs recorded yet.'}
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {firebaseAuditLogs.map((entry) => {
+                        const isAlert =
+                          entry.action.includes('FAILED') || entry.action.includes('REJECTED');
+                        const tsMs = getQueueTimestampMs(entry.createdAt);
+                        return (
+                          <tr key={entry.id}>
+                            <td className="py-2.5 px-4 font-mono text-[11px] text-slate-500 whitespace-nowrap">
+                              {tsMs ? new Date(tsMs).toLocaleString() : '—'}
+                            </td>
+                            <td
+                              className={`py-2.5 px-4 font-mono font-semibold whitespace-nowrap ${
+                                isAlert
+                                  ? 'text-rose-700 dark:text-rose-400'
+                                  : 'text-emerald-800 dark:text-emerald-400'
+                              }`}
+                            >
+                              {entry.action}
+                            </td>
+                            <td className="py-2.5 px-4">{entry.summary}</td>
+                            <td className="py-2.5 px-4 font-mono text-[11px] text-slate-500">
+                              {entry.actorEmail || entry.actorUid || 'System'}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                      {firebaseAuditLogs.length === 0 && (
+                        <tr>
+                          <td colSpan={4} className="py-8 text-center text-slate-500">
+                            {lang === 'bn'
+                              ? 'এখনো কোনো কনফিগারেশন পরিবর্তনের অডিট লগ নেই।'
+                              : 'No configuration audit logs recorded yet.'}
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            );
+          })()}
         </div>
       )}
 
-      {subTab === 'whatsapp' && (() => {
+      {subTab === 'messageQueue' && (() => {
         const sortedQueue = [...notifications].sort(
           (a, b) => getQueueTimestampMs(b.createdAt) - getQueueTimestampMs(a.createdAt)
         );
-        const waCount = sortedQueue.filter((n) => getQueueChannels(n).waActive).length;
         const msCount = sortedQueue.filter((n) => getQueueChannels(n).msActive).length;
         const puCount = sortedQueue.filter((n) => getQueueChannels(n).puActive).length;
 
         const filteredQueue = sortedQueue.filter((n) => {
           const ch = getQueueChannels(n);
-          if (queueChannelFilter === 'whatsapp' && !ch.waActive) return false;
           if (queueChannelFilter === 'messenger' && !ch.msActive) return false;
           if (queueChannelFilter === 'push' && !ch.puActive) return false;
 
@@ -5422,12 +3960,12 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h2 className="text-sm font-bold text-slate-950 dark:text-white tracking-wide">
-                    MASSEGE QUEUE
+                    MESSAGE QUEUE
                   </h2>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
                     {lang === 'bn'
-                      ? 'সক্রিয় (ON) WhatsApp, Facebook Messenger এবং Push Notification-এর সকল মেসেজ এখানে Queue হিসেবে সংরক্ষিত থাকে।'
-                      : 'All messages dispatched across enabled (ON) WhatsApp, Facebook Messenger, and Push Notification channels.'}
+                      ? 'সক্রিয় (ON) Facebook Messenger এবং FCM Push Notification-এর সকল মেসেজ এখানে Queue হিসেবে সংরক্ষিত থাকে।'
+                      : 'All messages dispatched across enabled (ON) Facebook Messenger and FCM Push Notification channels.'}
                   </p>
                 </div>
 
@@ -5443,10 +3981,10 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
 
                   {isAdmin && notifications.length > 0 && (
                     <div className="flex items-center gap-2">
-                      {!confirmClearWhatsapp ? (
+                      {!confirmClearQueue ? (
                         <button
                           type="button"
-                          onClick={() => setConfirmClearWhatsapp(true)}
+                          onClick={() => setConfirmClearQueue(true)}
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-200 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 font-medium"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
@@ -5467,7 +4005,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                           </button>
                           <button
                             type="button"
-                            onClick={() => setConfirmClearWhatsapp(false)}
+                            onClick={() => setConfirmClearQueue(false)}
                             className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700"
                           >
                             {t('cancel')}
@@ -5485,16 +4023,12 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                     [
                       ['all', lang === 'bn' ? `সকল (${sortedQueue.length})` : `All (${sortedQueue.length})`],
                       [
-                        'whatsapp',
-                        `WhatsApp: ${form.whatsappEnabled ? 'ON' : 'OFF'} (${waCount})`,
-                      ],
-                      [
                         'messenger',
                         `Facebook Messenger: ${form.messengerEnabled ? 'ON' : 'OFF'} (${msCount})`,
                       ],
                       [
                         'push',
-                        `Push Notification: ${form.pushEnabled ? 'ON' : 'OFF'} (${puCount})`,
+                        `FCM Push Notification: ${form.pushEnabled ? 'ON' : 'OFF'} (${puCount})`,
                       ],
                     ] as const
                   ).map(([k, lbl]) => (
@@ -5515,9 +4049,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
 
                 <div className="flex items-center gap-2">
                   <span className="text-[11px] text-slate-500">
-                    WA API: <strong>{serverCapabilities.whatsappReady ? 'Connected' : 'Pending'}</strong>
-                    {' · '}Messenger: <strong>{serverCapabilities.messengerReady ? 'Connected' : 'Pending'}</strong>
-                    {' · '}Push: <strong>{serverCapabilities.pushReady ? 'Ready' : 'Active'}</strong>
+                    Messenger: <strong>{form.messengerEnabled ? 'ON' : 'OFF'}</strong>
+                    {' · '}FCM Push: <strong>{form.pushEnabled ? 'ON' : 'OFF'}</strong>
                   </span>
                   <select
                     value={queueStatusFilter}
@@ -5547,8 +4080,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {filteredQueue.map((n) => {
-                  const phoneValid = isValidWhatsappPhone(n.recipientPhone);
-                  const { waActive, msActive, puActive } = getQueueChannels(n);
+                  const { msActive, puActive } = getQueueChannels(n);
                   const msStat = n.messengerStatus && n.messengerStatus !== 'None' ? n.messengerStatus : msActive ? 'Pending' : 'None';
                   const puStat = n.pushStatus && n.pushStatus !== 'None' ? n.pushStatus : puActive ? 'Pending' : 'None';
                   const createdMs = getQueueTimestampMs(n.createdAt);
@@ -5565,30 +4097,15 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                     <tr key={n.id}>
                       <td className="py-3 px-4 align-top">
                         <p className="font-semibold text-slate-900 dark:text-slate-100">{n.recipientName}</p>
-                        {n.recipientPhone || waActive ? (
-                          <p
-                            className={`font-mono ${
-                              phoneValid
-                                ? 'text-slate-500'
-                                : waActive
-                                  ? 'text-rose-600 dark:text-rose-400 font-semibold'
-                                  : 'text-slate-400'
-                            }`}
-                          >
-                            {n.recipientPhone || '-'}
-                            {!phoneValid && waActive && (
-                              <span className="ml-1.5 text-[10px]">
-                                ({lang === 'bn' ? 'অসম্পূর্ণ নম্বর' : 'Incomplete'})
-                              </span>
-                            )}
-                          </p>
+                        {n.recipientPhone ? (
+                          <p className="font-mono text-slate-500">{n.recipientPhone}</p>
                         ) : (
                           <p className="text-[11px] text-slate-400">
                             {msActive && puActive
-                              ? 'Messenger + Push'
+                              ? 'Messenger + FCM Push'
                               : msActive
                                 ? 'Facebook Messenger'
-                                : 'Push Notification'}
+                                : 'FCM Push Notification'}
                           </p>
                         )}
                         {timeStr && <p className="text-[10px] text-slate-400 mt-0.5">{timeStr}</p>}
@@ -5596,12 +4113,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
 
                       <td className="py-3 px-4 align-top">
                         <div className="flex flex-col gap-1 items-start">
-                          {waActive && (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-[10px] font-semibold">
-                              <MessageCircle className="w-3 h-3" />
-                              WhatsApp
-                            </span>
-                          )}
                           {msActive && (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 border border-blue-200 dark:border-blue-800 text-[10px] font-semibold">
                               <MessageSquare className="w-3 h-3" />
@@ -5611,7 +4122,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                           {puActive && (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-50 dark:bg-violet-950/60 text-violet-800 dark:text-violet-300 border border-violet-200 dark:border-violet-800 text-[10px] font-semibold">
                               <Bell className="w-3 h-3" />
-                              Push
+                              FCM Push
                             </span>
                           )}
                         </div>
@@ -5632,39 +4143,20 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                       </td>
 
                       <td className="py-3 px-4 align-top">
-                        <div className="flex flex-col gap-1.5 items-start">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {waActive && (
-                              <span
-                                className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[10px] font-semibold ${badgeColor(n.status)}`}
-                              >
-                                WA: {n.status}
-                              </span>
-                            )}
-                            {msActive && (
-                              <span
-                                className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[10px] font-semibold ${badgeColor(msStat)}`}
-                              >
-                                Messenger: {msStat}
-                              </span>
-                            )}
-                            {puActive && (
-                              <span
-                                className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[10px] font-semibold ${badgeColor(puStat)}`}
-                              >
-                                Push: {puStat}
-                              </span>
-                            )}
-                          </div>
-                          {(waActive || phoneValid) && (
-                            <button
-                              type="button"
-                              onClick={() => openWaCompose(n)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-700 text-white hover:bg-emerald-600 text-[11px] font-medium whitespace-nowrap"
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {msActive && (
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[10px] font-semibold ${badgeColor(msStat)}`}
                             >
-                              <MessageCircle className="w-3 h-3" />
-                              <span>WhatsApp</span>
-                            </button>
+                              Messenger: {msStat}
+                            </span>
+                          )}
+                          {puActive && (
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[10px] font-semibold ${badgeColor(puStat)}`}
+                            >
+                              Push: {puStat}
+                            </span>
                           )}
                         </div>
                       </td>
@@ -5699,8 +4191,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                   <tr>
                     <td colSpan={5} className="py-10 text-center text-slate-500">
                       {lang === 'bn'
-                        ? 'MASSEGE QUEUE-তে কোনো মেসেজ নেই।'
-                        : 'No messages in MASSEGE QUEUE yet.'}
+                        ? 'Message Queue-তে কোনো মেসেজ নেই।'
+                        : 'No messages in Message Queue yet.'}
                     </td>
                   </tr>
                 )}
@@ -5711,61 +4203,16 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
       })()}
 
       {subTab === 'messenger' && canManageSettings && (() => {
-        const callbackUrl =
-          messengerApiStatus?.callbackUrl ||
-          (typeof window !== 'undefined'
-            ? `${window.location.origin}/api/webhooks/messenger`
-            : '/api/webhooks/messenger');
-
-        const apiConnected = Boolean(
-          messengerApiStatus?.apiConnected ?? serverCapabilities.messengerReady
+        const cleanPageSlug = cleanMessengerPageUsername(
+          form.messengerPageUsername || messengerSettings?.pageUsername || ''
         );
-        const resolvedPageId =
-          messengerApiStatus?.pageId || messengerSettings?.pageId || 'Not set';
-        const resolvedPageName =
-          messengerApiStatus?.pageName ||
-          messengerSettings?.pageName ||
-          form.messengerPageUsername ||
-          form.nameEn;
-        const webhookVerified = Boolean(
-          messengerApiStatus?.webhookVerified ?? messengerSettings?.webhookVerified
-        );
-        const lastWebhookAt =
-          messengerApiStatus?.lastWebhookEventAt || messengerSettings?.lastWebhookEventAt || '';
-        const lastSuccessAt =
-          messengerApiStatus?.lastSuccessfulSendAt || messengerSettings?.lastSuccessfulSendAt || '';
-        const lastErrorText =
-          messengerApiStatus?.lastError || messengerSettings?.lastError || '';
-
-        // Merge Firestore & server mappings by PSID
-        const mergedMap = new Map<string, GuardianMessengerRecord>();
-        [...serverMessengerMappings, ...guardianMessengerRecords].forEach((m) => {
-          if (!m.psid) return;
-          const prev = mergedMap.get(m.psid);
-          if (!prev) {
-            mergedMap.set(m.psid, m);
-          } else {
-            const stuSet = new Set([...(prev.studentIds || []), ...(m.studentIds || [])].filter(Boolean));
-            const nameSet = new Set([...(prev.studentNames || []), ...(m.studentNames || [])].filter(Boolean));
-            mergedMap.set(m.psid, {
-              ...prev,
-              ...m,
-              studentIds: Array.from(stuSet),
-              studentNames: Array.from(nameSet),
-            });
-          }
-        });
-        const allMappings = Array.from(mergedMap.values()).sort((a, b) =>
-          String(b.lastInteractionAt || '').localeCompare(String(a.lastInteractionAt || ''))
-        );
-
-        // Merge Firestore & server logs by id
-        const mergedLogMap = new Map<string, MessengerLogItem>();
-        [...serverMessengerLogs, ...messengerLogs].forEach((l) => {
-          if (!l.id) return;
-          if (!mergedLogMap.has(l.id)) mergedLogMap.set(l.id, l);
-        });
-        const allLogs = Array.from(mergedLogMap.values()).sort(
+        const mMeUrl = cleanPageSlug ? `https://m.me/${cleanPageSlug}` : '';
+        const allMappings = [...guardianMessengerRecords]
+          .filter((m) => Boolean(m.psid))
+          .sort((a, b) =>
+            String(b.lastInteractionAt || '').localeCompare(String(a.lastInteractionAt || ''))
+          );
+        const allLogs = [...messengerLogs].sort(
           (a, b) => getQueueTimestampMs(b.createdAt) - getQueueTimestampMs(a.createdAt)
         );
 
@@ -5802,114 +4249,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
           return 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800';
         };
 
-        const handleTestConn = async () => {
-          setMessengerConnBusy(true);
-          setMessengerConnResult(null);
-          const res = await testMessengerApiConnection(portalToken);
-          setMessengerConnResult({
-            ok: Boolean(res.ok && res.connected),
-            text:
-              res.ok && res.connected
-                ? lang === 'bn'
-                  ? `সংযোগ সফল! Page: ${res.pageName || 'Connected'} (ID: ${res.pageId || '-'})`
-                  : `Connected successfully to Page: ${res.pageName || 'Facebook Page'} (ID: ${res.pageId || '-'})`
-                : res.error ||
-                  (lang === 'bn'
-                    ? 'Meta Graph API সংযোগ ব্যর্থ হয়েছে। PAGE_ACCESS_TOKEN পরীক্ষা করুন।'
-                    : 'Meta Graph API connection failed. Verify PAGE_ACCESS_TOKEN.'),
-          });
-          setMessengerConnBusy(false);
-          void loadMessengerDashboard();
-        };
-
-        const handleCheckWebhookEndpoint = async () => {
-          setWebhookCheckBusy(true);
-          setWebhookCheckMsg(null);
-          try {
-            const bearer = await getActiveBearerToken(portalToken);
-            const r = await fetch('/api/messenger/webhook-check', {
-              headers: bearer ? { Authorization: `Bearer ${bearer}` } : undefined,
-            });
-            if (r.ok) {
-              const j = (await r.json()) as {
-                ok?: boolean;
-                verifyTokenConfigured?: boolean;
-                appSecretConfigured?: boolean;
-              };
-              setWebhookCheckMsg({
-                ok: Boolean(j.ok),
-                text: lang === 'bn'
-                  ? `Webhook Endpoint সক্রিয় আছে। Verify Token: ${j.verifyTokenConfigured ? 'Configured' : 'Missing'}, App Secret HMAC: ${j.appSecretConfigured ? 'Configured' : 'Optional'}`
-                  : `Webhook Endpoint live. Verify Token: ${j.verifyTokenConfigured ? 'Configured' : 'Missing'}, App Secret HMAC: ${j.appSecretConfigured ? 'Configured' : 'Optional'}`,
-              });
-            } else {
-              // Fallback probe directly on GET /api/webhooks/messenger (expect 403/400 JSON rather than HTML 404)
-              const probe = await fetch('/api/webhooks/messenger?hub.mode=subscribe&hub.verify_token=__probe__&hub.challenge=1');
-              const ctype = probe.headers.get('content-type') || '';
-              if (!ctype.includes('text/html') && (probe.status === 403 || probe.status === 400)) {
-                setWebhookCheckMsg({
-                  ok: true,
-                  text:
-                    lang === 'bn'
-                      ? 'Webhook রুট সঠিকভাবে রেসপন্স করছে (404 HTML নয়)।'
-                      : 'Webhook route responds cleanly (non-HTML verification endpoint live).',
-                });
-              } else {
-                setWebhookCheckMsg({
-                  ok: false,
-                  text: lang === 'bn'
-                    ? `Webhook চেক ব্যর্থ (HTTP ${probe.status})`
-                    : `Webhook probe returned HTTP ${probe.status}`,
-                });
-              }
-            }
-          } catch (err) {
-            setWebhookCheckMsg({
-              ok: false,
-              text: err instanceof Error ? err.message : 'Webhook check failed',
-            });
-          } finally {
-            setWebhookCheckBusy(false);
-          }
-        };
-
-        const handleSendTestMsg = async (e: React.FormEvent) => {
-          e.preventDefault();
-          const cleanPsid = messengerTestPsid.trim();
-          if (!/^\d{6,40}$/.test(cleanPsid)) {
-            setMessengerTestResult({
-              ok: false,
-              text:
-                lang === 'bn'
-                  ? 'অনুগ্রহ করে সঠিক সংখ্যাসূচক Facebook PSID দিন (ফোন নম্বর নয়)।'
-                  : 'Enter a valid numeric Facebook PSID (not a phone number).',
-            });
-            return;
-          }
-          setMessengerTestSending(true);
-          setMessengerTestResult(null);
-          const matchedMap = allMappings.find((m) => m.psid === cleanPsid);
-          const res = await sendMessengerApiTestMessage({
-            portalToken,
-            psid: cleanPsid,
-            messageText: messengerTestText.trim(),
-            studentId: matchedMap?.studentIds?.[0],
-            studentName: matchedMap?.studentNames?.[0],
-            tag: messengerTestTag.trim() || undefined,
-            bypassPolicy: true,
-          });
-          setMessengerTestResult({
-            ok: Boolean(res.ok),
-            text: res.ok
-              ? lang === 'bn'
-                ? `টেস্ট মেসেজ পাঠানো হয়েছে! Message ID: ${res.fbMessageId || 'Sent'}`
-                : `Test message sent! FB Message ID: ${res.fbMessageId || 'Sent'}`
-              : `${res.errorCode ? `[Meta ${res.errorCode}] ` : ''}${res.errorMessage || 'Send failed'}`,
-          });
-          setMessengerTestSending(false);
-          void loadMessengerDashboard();
-        };
-
         const handleSaveManualMapping = async (e: React.FormEvent) => {
           e.preventDefault();
           const cleanPsid = linkPsid.trim();
@@ -5938,8 +4277,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
               `${stu.studentCode} ${stu.nameBn || stu.nameEn}`,
             ])
           );
-          const res = await linkGuardianMessengerMapping({
-            portalToken,
+          const res = await linkGuardianMessengerInFirestore({
             psid: cleanPsid,
             guardianName: linkGuardianName.trim() || existing?.guardianName || stu.guardianName || '',
             studentIds: nextIds,
@@ -5951,14 +4289,12 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             ok: Boolean(res.ok),
             text: res.ok
               ? lang === 'bn'
-                ? `${stu.nameBn || stu.nameEn}-এর সাথে PSID (${cleanPsid}) যুক্ত হয়েছে।`
-                : `Linked PSID ${cleanPsid} to ${stu.nameEn || stu.nameBn}.`
+                ? `${stu.nameBn || stu.nameEn}-এর সাথে PSID (${cleanPsid}) Firestore-এ যুক্ত হয়েছে।`
+                : `Linked PSID ${cleanPsid} to ${stu.nameEn || stu.nameBn} in Firestore.`
               : res.error || 'Failed to save mapping.',
           });
           if (res.ok) {
             setLinkStudentId('');
-            void onPortalSyncSuccess?.();
-            void loadMessengerDashboard();
           }
           setLinkBusy(false);
         };
@@ -5966,8 +4302,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         const handleToggleMappingStatus = async (m: GuardianMessengerRecord) => {
           const nextStatus: 'active' | 'disconnected' =
             m.status === 'active' ? 'disconnected' : 'active';
-          const res = await linkGuardianMessengerMapping({
-            portalToken,
+          await linkGuardianMessengerInFirestore({
             psid: m.psid,
             guardianName: m.guardianName || '',
             studentIds: m.studentIds || [],
@@ -5975,9 +4310,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             consent: nextStatus === 'active',
             status: nextStatus,
           });
-          if (res.ok) {
-            void loadMessengerDashboard();
-          }
         };
 
         const formatIsoOrTs = (val: unknown): string => {
@@ -6001,7 +4333,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
 
         return (
           <div className="space-y-6 text-xs">
-            {/* Section 1: Facebook Messenger Settings */}
+            {/* Section 1: Facebook Messenger Links, Policy & Firestore Records */}
             <div className="p-5 sm:p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-5">
               <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-4">
                 <div className="space-y-1">
@@ -6009,224 +4341,97 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                     <MessageSquare className="w-4 h-4 text-blue-600 dark:text-blue-400" />
                     <span>
                       {lang === 'bn'
-                        ? 'Facebook Messenger Settings (Meta Page API & Webhook)'
-                        : 'Facebook Messenger Settings (Meta Page API & Webhook)'}
+                        ? 'Facebook Messenger ও অভিভাবক সংযোগ (Firestore)'
+                        : 'Facebook Messenger & Guardian Links (Firestore)'}
                     </span>
                   </h2>
                   <p className="text-slate-500 dark:text-slate-400">
                     {lang === 'bn'
-                      ? 'Cloudflare Pages Functions + Meta Graph API সংযোগ, Webhook ভেরিফিকেশন, ২৪ ঘণ্টার নীতি ও অভিভাবক PSID ম্যাপিং।'
-                      : 'Cloudflare Pages Functions + Meta Graph API connection, webhook verification, 24h messaging policy, and guardian PSID mapping.'}
+                      ? 'Firestore-ভিত্তিক m.me সংযোগ লিংক, ২৪ ঘণ্টার মেসেজিং নীতি, মডিউল সুইচ ও অভিভাবক PSID ম্যাপিং।'
+                      : 'Firestore-backed m.me connection link, 24-hour messaging policy, module toggles, and guardian PSID mapping.'}
                   </p>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={messengerApiLoading}
-                    onClick={() => void loadMessengerDashboard()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 font-medium"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${messengerApiLoading ? 'animate-spin' : ''}`} />
-                    <span>{lang === 'bn' ? 'রিফ্রেশ' : 'Refresh'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={messengerConnBusy}
-                    onClick={() => void handleTestConn()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-600 text-white font-semibold disabled:opacity-50"
-                  >
-                    <Activity className="w-3.5 h-3.5" />
-                    <span>
-                      {messengerConnBusy
-                        ? '...'
-                        : lang === 'bn'
-                          ? 'Test Connection'
-                          : 'Test Connection'}
-                    </span>
-                  </button>
-
-                  {canManageSystem && (
-                    <button
-                      type="button"
-                      onClick={() => setSubTab('integrations')}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 font-medium"
-                    >
-                      <KeyRound className="w-3.5 h-3.5" />
-                      <span>{lang === 'bn' ? 'API Token সেটআপ' : 'API Secrets'}</span>
-                    </button>
-                  )}
                 </div>
               </div>
 
-              {messengerConnResult && (
-                <div
-                  className={`p-3 rounded-lg border flex items-center gap-2 ${
-                    messengerConnResult.ok
-                      ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
-                      : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-300'
-                  }`}
-                >
-                  {messengerConnResult.ok ? (
-                    <CheckCircle2 className="w-4 h-4 shrink-0" />
-                  ) : (
-                    <AlertCircle className="w-4 h-4 shrink-0" />
-                  )}
-                  <span>{messengerConnResult.text}</span>
-                </div>
-              )}
-
               {/* Status Overview Cards */}
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                 <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 space-y-1.5">
                   <div className="flex items-center justify-between">
-                    <span className="text-[11px] text-slate-500 font-medium">API Connection Status</span>
+                    <span className="text-[11px] text-slate-500 font-medium">Messenger Channel</span>
                     <span
                       className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold ${
-                        apiConnected
+                        form.messengerEnabled
                           ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
-                          : 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700'
                       }`}
                     >
-                      {apiConnected ? 'Connected' : 'Pending Token'}
+                      {form.messengerEnabled ? 'Enabled (ON)' : 'Disabled (OFF)'}
                     </span>
                   </div>
                   <p className="font-bold text-slate-950 dark:text-white truncate">
-                    {resolvedPageName}
+                    {cleanPageSlug ? `@${cleanPageSlug}` : form.nameEn}
                   </p>
-                  <p className="font-mono text-[11px] text-slate-500 tabular-nums">
-                    Page ID: {resolvedPageId}
+                  <p className="font-mono text-[11px] text-slate-500 truncate">
+                    {mMeUrl || (lang === 'bn' ? 'Page username সেট করা হয়নি' : 'Page username not set')}
                   </p>
-                </div>
-
-                <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] text-slate-500 font-medium">Webhook Status</span>
-                    <span
-                      className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold ${
-                        webhookVerified
-                          ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
-                          : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
-                      }`}
-                    >
-                      {webhookVerified ? 'Verified' : 'Ready to Verify'}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-slate-700 dark:text-slate-300 tabular-nums">
-                    Last Event: {lastWebhookAt ? formatIsoOrTs(lastWebhookAt) : 'None yet'}
-                  </p>
-                  <button
-                    type="button"
-                    disabled={webhookCheckBusy}
-                    onClick={() => void handleCheckWebhookEndpoint()}
-                    className="inline-flex items-center gap-1 text-[11px] text-blue-700 dark:text-blue-400 hover:underline font-medium"
-                  >
-                    <Webhook className="w-3 h-3" />
-                    <span>{webhookCheckBusy ? 'Checking...' : 'Check Webhook Endpoint'}</span>
-                  </button>
                 </div>
 
                 <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 space-y-1.5">
                   <span className="text-[11px] text-slate-500 font-medium block">
-                    Server Environment Flags
+                    {lang === 'bn' ? 'সংযুক্ত অভিভাবক' : 'Connected Guardians'}
                   </span>
-                  <div className="flex flex-wrap gap-1.5">
-                    <span
-                      className={`px-1.5 py-0.5 rounded-md border text-[10px] font-mono ${
-                        messengerApiStatus?.hasVerifyToken ?? true
-                          ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
-                          : 'bg-rose-50 text-rose-700 border-rose-200'
-                      }`}
-                    >
-                      VERIFY_TOKEN
-                    </span>
-                    <span
-                      className={`px-1.5 py-0.5 rounded-md border text-[10px] font-mono ${
-                        messengerApiStatus?.hasPageAccessToken ?? apiConnected
-                          ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
-                          : 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800'
-                      }`}
-                    >
-                      PAGE_TOKEN
-                    </span>
-                    <span
-                      className={`px-1.5 py-0.5 rounded-md border text-[10px] font-mono ${
-                        messengerApiStatus?.hasAppSecret
-                          ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
-                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border-slate-300 dark:border-slate-700'
-                      }`}
-                    >
-                      APP_SECRET
-                    </span>
-                    <span
-                      className={`px-1.5 py-0.5 rounded-md border text-[10px] font-mono ${
-                        messengerApiStatus?.hasServiceAccount
-                          ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
-                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border-slate-300 dark:border-slate-700'
-                      }`}
-                    >
-                      FIREBASE_SA
-                    </span>
-                  </div>
+                  <p className="text-lg font-bold text-slate-950 dark:text-white tabular-nums">
+                    {allMappings.filter((m) => m.status === 'active').length}
+                  </p>
                   <p className="text-[11px] text-slate-500 tabular-nums">
-                    Connected Guardians: <strong>{allMappings.filter((m) => m.status === 'active').length}</strong>
+                    Total mappings: {allMappings.length}
                   </p>
                 </div>
 
                 <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 space-y-1.5">
                   <span className="text-[11px] text-slate-500 font-medium block">
-                    Delivery Diagnostics
+                    {lang === 'bn' ? 'মেসেজ হিস্ট্রি (Firestore)' : 'Message Logs (Firestore)'}
                   </span>
-                  <p className="text-[11px] text-slate-700 dark:text-slate-300 tabular-nums">
-                    Last Send: {lastSuccessAt ? formatIsoOrTs(lastSuccessAt) : 'Not sent yet'}
+                  <p className="text-lg font-bold text-slate-950 dark:text-white tabular-nums">
+                    {allLogs.length}
                   </p>
-                  <p className="text-[11px] text-rose-600 dark:text-rose-400 line-clamp-2">
-                    {lastErrorText ? `Error: ${lastErrorText}` : 'No active Messenger API error'}
+                  <p className="text-[11px] text-slate-500">
+                    24h Policy: {form.messengerEnforce24hWindow ?? true ? 'Enforced' : 'Flexible'}
                   </p>
                 </div>
               </div>
 
-              {webhookCheckMsg && (
-                <div
-                  className={`p-3 rounded-lg border flex items-center gap-2 ${
-                    webhookCheckMsg.ok
-                      ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
-                      : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-300'
-                  }`}
-                >
-                  <Webhook className="w-4 h-4 shrink-0" />
-                  <span>{webhookCheckMsg.text}</span>
+              {/* m.me Deep Link Helper */}
+              {mMeUrl && (
+                <div className="p-3.5 rounded-lg border border-blue-200 dark:border-blue-900 bg-blue-50/50 dark:bg-blue-950/20 flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-0.5 min-w-0">
+                    <p className="font-semibold text-slate-900 dark:text-white">
+                      {lang === 'bn'
+                        ? 'অভিভাবক m.me সরাসরি মেসেঞ্জার লিংক'
+                        : 'Guardian m.me Direct Messenger Link'}
+                    </p>
+                    <p className="font-mono text-[11px] text-blue-800 dark:text-blue-300 truncate">
+                      {mMeUrl}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (typeof window !== 'undefined' && navigator.clipboard) {
+                        void navigator.clipboard.writeText(mMeUrl);
+                        setMessengerLinkCopied(true);
+                        setTimeout(() => setMessengerLinkCopied(false), 2000);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-300 font-medium hover:bg-blue-50"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>{messengerLinkCopied ? (lang === 'bn' ? 'কপি হয়েছে' : 'Copied!') : (lang === 'bn' ? 'লিংক কপি করুন' : 'Copy m.me Link')}</span>
+                  </button>
                 </div>
               )}
 
-              {/* Callback URL Bar */}
-              <div className="p-3.5 rounded-lg border border-blue-200 dark:border-blue-900 bg-blue-50/50 dark:bg-blue-950/20 flex flex-wrap items-center justify-between gap-3">
-                <div className="space-y-0.5 min-w-0">
-                  <p className="font-semibold text-slate-900 dark:text-white">
-                    Meta Webhook Callback URL (Subscribed Fields: messages, messaging_postbacks, messaging_optins, message_deliveries)
-                  </p>
-                  <p className="font-mono text-[11px] text-blue-800 dark:text-blue-300 truncate">
-                    {callbackUrl}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (typeof window !== 'undefined' && navigator.clipboard) {
-                      void navigator.clipboard.writeText(callbackUrl);
-                      setWebhookCopied(true);
-                      setTimeout(() => setWebhookCopied(false), 2000);
-                    }
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-300 font-medium hover:bg-blue-50"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                  <span>{webhookCopied ? 'Copied!' : 'Copy Callback URL'}</span>
-                </button>
-              </div>
-
-              {/* Policy, Module Toggles & Test Message Grid */}
+              {/* Policy, Module Toggles & Manual PSID Mapping Grid */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 pt-2">
                 {/* Left: Messenger Policy & Module Settings */}
                 <form
@@ -6359,18 +4564,18 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                       </button>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-1">
-                      {WHATSAPP_TEMPLATE_META.map((meta) => {
-                        const enabled = !form.whatsappTemplatesDisabled?.[meta.key];
+                      {MESSAGE_TEMPLATE_META.map((meta) => {
+                        const enabled = !form.messageTemplatesDisabled?.[meta.key];
                         return (
                           <button
                             key={meta.key}
                             type="button"
                             onClick={() =>
                               setForm((prev) => {
-                                const nextDisabled = { ...(prev.whatsappTemplatesDisabled || {}) };
+                                const nextDisabled = { ...(prev.messageTemplatesDisabled || {}) };
                                 if (enabled) nextDisabled[meta.key] = true;
                                 else delete nextDisabled[meta.key];
-                                return { ...prev, whatsappTemplatesDisabled: nextDisabled };
+                                return { ...prev, messageTemplatesDisabled: nextDisabled };
                               })
                             }
                             className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border text-left transition ${
@@ -6407,89 +4612,23 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                   </button>
                 </form>
 
-                {/* Right: Test Message + Manual PSID Mapping */}
+                {/* Right: Manual PSID Mapping & Portal Guide */}
                 <div className="space-y-4">
-                  <form
-                    onSubmit={handleSendTestMsg}
-                    className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3"
-                  >
+                  <div className="p-4 rounded-xl border border-blue-200 dark:border-blue-900 bg-blue-50/40 dark:bg-blue-950/20 space-y-2">
                     <h3 className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-                      <Send className="w-3.5 h-3.5 text-blue-600" />
-                      <span>{lang === 'bn' ? 'টেস্ট Messenger মেসেজ পাঠান' : 'Send Test Messenger Message'}</span>
+                      <MessageCircle className="w-3.5 h-3.5 text-blue-600" />
+                      <span>
+                        {lang === 'bn'
+                          ? 'অভিভাবক সংযোগ ও ইন-অ্যাপ মেসেঞ্জার নির্দেশনা'
+                          : 'Guardian Messenger Link & In-App Alerts'}
+                      </span>
                     </h3>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <div>
-                        <label className="block mb-1 font-medium text-[11px]">
-                          Guardian PSID (Numeric)
-                        </label>
-                        <input
-                          value={messengerTestPsid}
-                          onChange={(e) => setMessengerTestPsid(e.target.value)}
-                          placeholder="e.g. 2658491029384756"
-                          className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono tabular-nums"
-                        />
-                      </div>
-                      <div>
-                        <label className="block mb-1 font-medium text-[11px]">
-                          Quick Pick Linked Guardian
-                        </label>
-                        <select
-                          value=""
-                          onChange={(e) => {
-                            if (e.target.value) setMessengerTestPsid(e.target.value);
-                          }}
-                          className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                        >
-                          <option value="">-- Select PSID --</option>
-                          {allMappings.map((m) => (
-                            <option key={m.psid} value={m.psid}>
-                              {(m.guardianName || m.studentNames?.[0] || 'Guardian')} ({m.psid})
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
-
-                    <div>
-                      <label className="block mb-1 font-medium text-[11px]">Test Message Text</label>
-                      <textarea
-                        rows={2}
-                        value={messengerTestText}
-                        onChange={(e) => setMessengerTestText(e.target.value)}
-                        className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
-                      />
-                    </div>
-
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <input
-                        value={messengerTestTag}
-                        onChange={(e) => setMessengerTestTag(e.target.value)}
-                        placeholder="Optional Meta Tag (leave blank for RESPONSE)"
-                        className="flex-1 min-w-[200px] px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono text-[11px]"
-                      />
-                      <button
-                        type="submit"
-                        disabled={messengerTestSending}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-600 text-white font-semibold disabled:opacity-50"
-                      >
-                        <Send className="w-3.5 h-3.5" />
-                        <span>{messengerTestSending ? 'Sending...' : 'Send Test Message'}</span>
-                      </button>
-                    </div>
-
-                    {messengerTestResult && (
-                      <div
-                        className={`p-2.5 rounded-lg border text-[11px] ${
-                          messengerTestResult.ok
-                            ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
-                            : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-300'
-                        }`}
-                      >
-                        {messengerTestResult.text}
-                      </div>
-                    )}
-                  </form>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                      {lang === 'bn'
+                        ? 'অভিভাবকেরা Student/Parent Portal থেকে m.me পেজ লিংকের মাধ্যমে সংযুক্ত হতে পারেন এবং সরাসরি ইন-অ্যাপ Central Messenger ও FCM Push Notification-এ তাৎক্ষণিক অ্যালার্ট পাবেন।'
+                        : 'Guardians can open the m.me page link from the Student/Parent Portal and receive instant school alerts via in-app Central Messenger and FCM Push Notifications.'}
+                    </p>
+                  </div>
 
                   {/* Link PSID to Student (Multi-student support) */}
                   <form
@@ -6671,8 +4810,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                   </h2>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
                     {lang === 'bn'
-                      ? 'প্রেরিত ও আগত সকল Facebook Messenger বার্তা, শিক্ষার্থী/অভিভাবক তথ্য, মডিউল এবং Meta API ত্রুটি বিবরণ।'
-                      : 'All outbound and inbound Messenger dispatches with student/guardian details, module/subject, and Meta API errors.'}
+                      ? 'প্রেরিত ও আগত সকল Facebook Messenger বার্তা, শিক্ষার্থী/অভিভাবক তথ্য ও মডিউল বিবরণ।'
+                      : 'All outbound and inbound Messenger dispatches recorded in Firestore with student/guardian details.'}
                   </p>
                 </div>
 
@@ -6713,7 +4852,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                     <th className="py-3 px-4 font-medium">Module / Subject</th>
                     <th className="py-3 px-4 font-medium">Date &amp; Time</th>
                     <th className="py-3 px-4 font-medium">Status</th>
-                    <th className="py-3 px-4 font-medium">Message / Meta API Error</th>
+                    <th className="py-3 px-4 font-medium">Message / Notes</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -6767,7 +4906,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                         )}
                         {log.errorMessage && (
                           <p className="mt-1 text-[11px] text-rose-600 dark:text-rose-400 font-medium">
-                            {log.errorCode ? `[Meta ${log.errorCode}] ` : ''}
                             {log.errorMessage}
                           </p>
                         )}
@@ -7037,30 +5175,18 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
 
             return (
               <>
-                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto text-xs">
-                  <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-slate-700 dark:text-slate-200">
-                    <div className="flex items-center gap-2 font-semibold">
-                      <KeyRound className="w-4 h-4 text-emerald-800 dark:text-emerald-400 shrink-0" />
+                {canMutateUsers && (
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden text-xs">
+                    <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2 font-semibold text-slate-800 dark:text-slate-200">
+                      <UserPlus className="w-4 h-4 text-emerald-800 dark:text-emerald-400 shrink-0" />
                       <span>
                         {lang === 'bn'
-                          ? 'পোর্টাল User ID ব্যবহারকারী (নতুন Firebase User যোগ করুন)'
-                          : 'Portal User ID Accounts (Add Firebase User)'}
+                          ? 'সরাসরি নতুন Firebase User যোগ করুন (User ID / Email ও Password)'
+                          : 'Add New Firebase User Directly (User ID / Email & Password)'}
                       </span>
                     </div>
-                    {portalCredsLoading && <span className="text-[11px] text-slate-400">Loading...</span>}
-                  </div>
 
-                  {canMutateUsers && (
-                    <div className="p-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 space-y-3">
-                      <div className="flex items-center gap-2 text-slate-800 dark:text-slate-200 font-semibold">
-                        <UserPlus className="w-4 h-4 text-emerald-800 dark:text-emerald-400 shrink-0" />
-                        <span>
-                          {lang === 'bn'
-                            ? 'সরাসরি নতুন Firebase User যোগ করুন (User ID / Email ও Password)'
-                            : 'Add New Firebase User Directly (User ID / Email & Password)'}
-                        </span>
-                      </div>
-
+                    <div className="p-4 bg-slate-50/70 dark:bg-slate-950/40">
                       <form onSubmit={handleCreateFirebaseUser} className="space-y-3">
                         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
                           <div>
@@ -7229,77 +5355,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                         </div>
                       </form>
                     </div>
-                  )}
-
-                  <table className="w-full min-w-[680px] text-left">
-                    <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
-                      <tr>
-                        <th className="py-2.5 px-4 font-medium">User ID</th>
-                        <th className="py-2.5 px-4 font-medium">{lang === 'bn' ? 'নাম' : 'Name'}</th>
-                        <th className="py-2.5 px-4 font-medium">{lang === 'bn' ? 'ভূমিকা / ক্যাটাগরি' : 'Role'}</th>
-                        <th className="py-2.5 px-4 font-medium">{lang === 'bn' ? 'বিশেষ অনুমতি' : 'Custom Overrides'}</th>
-                        {canManageSystem && (
-                          <th className="py-2.5 px-4 font-medium text-right">{lang === 'bn' ? 'নিয়ন্ত্রণ' : 'Configure'}</th>
-                        )}
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {portalCreds.map((pc) => {
-                        const ov = form.userPermissionOverrides?.[pc.userId];
-                        const allowCount = ov?.allow?.length || 0;
-                        const denyCount = ov?.deny?.length || 0;
-                        return (
-                          <tr key={pc.key}>
-                            <td className="py-2.5 px-4 font-mono font-semibold text-emerald-800 dark:text-emerald-400">
-                              {pc.userId}
-                            </td>
-                            <td className="py-2.5 px-4">{pc.displayName || '-'}</td>
-                            <td className="py-2.5 px-4">{getCategoryLabel(pc.role, lang)}</td>
-                            <td className="py-2.5 px-4 font-mono text-[11px]">
-                              {allowCount || denyCount ? (
-                                <span>
-                                  +{allowCount} allow / -{denyCount} deny
-                                </span>
-                              ) : (
-                                <span className="text-slate-400">Role Default</span>
-                              )}
-                            </td>
-                            {canManageSystem && (
-                              <td className="py-2.5 px-4 text-right">
-                                {pc.role !== 'super_admin' ? (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setOverrideTarget({
-                                        key: pc.userId,
-                                        label: `${pc.displayName || pc.userId} (${pc.userId})`,
-                                        role: pc.role,
-                                      })
-                                    }
-                                    className="px-2.5 py-1 rounded-md border border-emerald-700 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 font-medium"
-                                  >
-                                    {lang === 'bn' ? 'অনুমতি সম্পাদনা' : 'Edit Permissions'}
-                                  </button>
-                                ) : (
-                                  <span className="text-slate-400">Full Access</span>
-                                )}
-                              </td>
-                            )}
-                          </tr>
-                        );
-                      })}
-                      {portalCreds.length === 0 && (
-                        <tr>
-                          <td colSpan={canManageSystem ? 5 : 4} className="py-6 text-center text-slate-500">
-                            {lang === 'bn'
-                              ? 'এখনও কোনো পোর্টাল User ID তালিকা পাওয়া যায়নি।'
-                              : 'No portal User ID credentials configured yet.'}
-                          </td>
-                        </tr>
-                      )}
-                    </tbody>
-                  </table>
-                </div>
+                  </div>
+                )}
 
                 {/* Firebase Users Directory, Role Assignment & Profile Connection */}
                 <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden text-xs">
@@ -7321,32 +5378,30 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                         </div>
                       </div>
 
-                      {!portalToken && (
-                        <div className="flex flex-wrap items-center gap-2">
-                          {authSyncMeta?.lastSyncedAt && (
-                            <span className="text-[11px] text-slate-400 font-mono">
-                              {lang === 'bn' ? 'সর্বশেষ সিঙ্ক:' : 'Synced:'} {authSyncMeta.lastSyncedAt}
-                            </span>
-                          )}
-                          <button
-                            type="button"
-                            disabled={userSyncLoading}
-                            onClick={() => void syncUsersDirectory(true)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-700 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 font-medium disabled:opacity-50"
-                          >
-                            <RefreshCw className={`w-3.5 h-3.5 ${userSyncLoading ? 'animate-spin' : ''}`} />
-                            <span>
-                              {userSyncLoading
-                                ? lang === 'bn'
-                                  ? 'সিঙ্ক হচ্ছে...'
-                                  : 'Syncing...'
-                                : lang === 'bn'
-                                  ? 'ইউজার সিঙ্ক করুন'
-                                  : 'Sync Users'}
-                            </span>
-                          </button>
-                        </div>
-                      )}
+                      <div className="flex flex-wrap items-center gap-2">
+                        {userSyncTime && (
+                          <span className="text-[11px] text-slate-400 font-mono">
+                            {lang === 'bn' ? 'সর্বশেষ সিঙ্ক:' : 'Synced:'} {userSyncTime}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          disabled={userSyncLoading}
+                          onClick={() => void syncUsersDirectory(true)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-700 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 font-medium disabled:opacity-50"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${userSyncLoading ? 'animate-spin' : ''}`} />
+                          <span>
+                            {userSyncLoading
+                              ? lang === 'bn'
+                                ? 'সিঙ্ক হচ্ছে...'
+                                : 'Syncing...'
+                              : lang === 'bn'
+                                ? 'ইউজার সিঙ্ক করুন'
+                                : 'Sync Users'}
+                          </span>
+                        </button>
+                      </div>
                     </div>
 
                     {!isPrimarySuperAdminUser && (
@@ -7357,14 +5412,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                             ? 'নিরাপত্তা নীতি: Primary Super Admin-এর বিশেষ ক্ষমতা (System Config, Role Permissions, Super Admin নির্ধারণ ও অডিট লগ মোছা) সম্পূর্ণ সুরক্ষিত।'
                             : 'Security policy: Primary Super Admin privileges (System Config, Role Matrix, assigning Super Admin, and modifying Primary Super Admin) are locked and protected.'}
                         </span>
-                      </div>
-                    )}
-
-                    {authSyncMeta && !authSyncMeta.authSyncAvailable && !portalToken && (
-                      <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 text-[11px]">
-                        {lang === 'bn'
-                          ? 'নোট: ইন-অ্যাপ তৈরি বা লগইন করা প্রতিটি নতুন User স্বয়ংক্রিয়ভাবে এই তালিকায় যুক্ত হবে। সরাসরি Firebase Console থেকে তৈরি করা User লগইন করার আগেই তালিকাভুক্ত করতে চাইলে Cloudflare Secrets-এ FIREBASE_SERVICE_ACCOUNT_JSON যুক্ত করুন।'
-                          : 'Note: All in-app and signed-in users appear automatically. Add FIREBASE_SERVICE_ACCOUNT_JSON in Cloudflare Secrets to also pre-sync users created directly in Firebase Console before their first sign-in.'}
                       </div>
                     )}
 
@@ -8110,6 +6157,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
       {subTab === 'centralMessenger' && canManageSettings && (
         <CentralNotificationAdminPanel
           lang={lang}
+          user={user}
           settings={settings}
           students={students}
           bootstrap={centralBootstrap}
@@ -8117,82 +6165,11 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             if (onRefreshCentralBootstrap) await onRefreshCentralBootstrap();
           }}
           onSavePolicy={handleSaveCentralPolicy}
-          getAuthHeaders={async (): Promise<Record<string, string>> => {
-            const bearer = await getActiveBearerToken(portalToken);
-            return bearer ? { Authorization: `Bearer ${bearer}` } : {};
-          }}
         />
       )}
 
       {subTab === 'audit' && (
         <div className="space-y-6 text-xs">
-          {canManageSystem && (
-            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
-              <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div className="font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                    <Shield className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
-                    <span>
-                      {lang === 'bn'
-                        ? `সিস্টেম ও Firebase কনফিগারেশন অডিট লগ (${serverConfigAuditLogs.length})`
-                        : `System & Firebase Configuration Audit Logs (${serverConfigAuditLogs.length})`}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-slate-500 mt-0.5">
-                    {lang === 'bn'
-                      ? 'Firebase পরিবর্তন, Rollback এবং ব্যর্থ পাসওয়ার্ড যাচাইয়ের স্থায়ী সার্ভার লগ।'
-                      : 'Persistent server-side audit log for Firebase changes, rollbacks, and failed password checks.'}
-                  </p>
-                </div>
-              </div>
-              <table className="w-full min-w-[640px] text-left">
-                <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
-                  <tr>
-                    <th className="py-2.5 px-4 font-medium">Time</th>
-                    <th className="py-2.5 px-4 font-medium">Action</th>
-                    <th className="py-2.5 px-4 font-medium">Module</th>
-                    <th className="py-2.5 px-4 font-medium">Summary</th>
-                    <th className="py-2.5 px-4 font-medium">Actor</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {serverConfigAuditLogs.map((entry) => (
-                    <tr key={entry.id}>
-                      <td className="py-2.5 px-4 font-mono text-[11px] text-slate-500 whitespace-nowrap">
-                        {entry.createdAt ? new Date(entry.createdAt).toLocaleString() : '—'}
-                      </td>
-                      <td
-                        className={`py-2.5 px-4 font-mono font-semibold whitespace-nowrap ${
-                          entry.action.includes('FAILED') || entry.action.includes('REJECTED')
-                            ? 'text-rose-700 dark:text-rose-400'
-                            : 'text-emerald-800 dark:text-emerald-400'
-                        }`}
-                      >
-                        {entry.action}
-                      </td>
-                      <td className="py-2.5 px-4 font-mono">{entry.module}</td>
-                      <td className="py-2.5 px-4">{entry.summary}</td>
-                      <td className="py-2.5 px-4 font-mono text-slate-500">
-                        {entry.actorEmail || entry.actorUid || 'System'}
-                      </td>
-                    </tr>
-                  ))}
-                  {serverConfigAuditLogs.length === 0 && (
-                    <tr>
-                      <td colSpan={5} className="py-8 text-center text-slate-500">
-                        {fbAdminLoading
-                          ? '...'
-                          : lang === 'bn'
-                            ? 'কোনো সার্ভার কনফিগারেশন লগ পাওয়া যায়নি।'
-                            : 'No server configuration audit logs found.'}
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          )}
-
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto text-xs">
             <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
               <span className="font-medium text-slate-700 dark:text-slate-300">
@@ -8280,116 +6257,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         </div>
       )}
 
-      {/* WhatsApp Direct Send & Number Correction Modal */}
-      {waComposeItem && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <form
-            onSubmit={handleSendWaModal}
-            className="max-w-lg w-full rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4 text-xs"
-          >
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <MessageCircle className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
-                <h3 className="text-sm font-bold text-slate-950 dark:text-white">
-                  {lang === 'bn'
-                    ? `WhatsApp মেসেজ পাঠান — ${waComposeItem.recipientName}`
-                    : `Send WhatsApp — ${waComposeItem.recipientName}`}
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setWaComposeItem(null)}
-                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div>
-              <label className="block mb-1 font-medium">
-                {lang === 'bn'
-                  ? 'প্রাপকের WhatsApp / মোবাইল নম্বর (যেমন: +88017XXXXXXXX)'
-                  : 'Recipient WhatsApp / Phone (e.g. +88017XXXXXXXX)'}
-              </label>
-              <input
-                required
-                type="tel"
-                value={waComposePhone}
-                onChange={(e) => setWaComposePhone(e.target.value)}
-                placeholder="+88017XXXXXXXX"
-                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-              />
-            </div>
-
-            <div>
-              <label className="block mb-1 font-medium">
-                {lang === 'bn' ? 'বার্তা (Message)' : 'Message'}
-              </label>
-              <textarea
-                required
-                rows={4}
-                value={waComposeMsg}
-                onChange={(e) => setWaComposeMsg(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
-              />
-            </div>
-
-            {waFeedback && (
-              <div
-                className={`p-3 rounded-lg border ${
-                  waFeedback.ok
-                    ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
-                    : 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200'
-                }`}
-              >
-                {waFeedback.text}
-              </div>
-            )}
-
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
-              {normalizeWhatsappDigits(waComposePhone) ? (
-                <a
-                  href={`https://wa.me/${normalizeWhatsappDigits(waComposePhone)}?text=${encodeURIComponent(waComposeMsg)}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-600 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 font-medium"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  <span>{lang === 'bn' ? 'WhatsApp অ্যাপে পাঠান' : 'Open in WhatsApp'}</span>
-                </a>
-              ) : (
-                <span className="text-slate-400">
-                  {lang === 'bn' ? 'বৈধ নম্বর দিলে সরাসরি লিংক চালু হবে' : 'Enter valid digits for direct link'}
-                </span>
-              )}
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setWaComposeItem(null)}
-                  className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 font-medium"
-                >
-                  {t('cancel')}
-                </button>
-                <button
-                  type="submit"
-                  disabled={waSending}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-900 text-white font-medium hover:bg-emerald-800 disabled:opacity-50"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  <span>
-                    {waSending
-                      ? '...'
-                      : lang === 'bn'
-                        ? 'সংরক্ষণ ও API দিয়ে পাঠান'
-                        : 'Save & Dispatch'}
-                  </span>
-                </button>
-              </div>
-            </div>
-          </form>
-        </div>
-      )}
 
       {/* Individual User Permission Override Modal (Super Admin & School Admin within limits) */}
       {overrideTarget && (canManageSystem || canMutateUsers) && (

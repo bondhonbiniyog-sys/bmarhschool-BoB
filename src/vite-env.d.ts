@@ -23,3 +23,5 @@ declare const __ENV_CLOUDINARY_PUBLIC__: {
   cloudName?: string;
   uploadPreset?: string;
 } | null;
+
+declare const __ENV_SUPER_ADMIN_EMAIL__: string;

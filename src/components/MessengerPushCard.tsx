@@ -21,8 +21,6 @@ interface MessengerPushCardProps {
   lang: Language;
   settings: SchoolSettings;
   user: UserAccount;
-  portalToken?: string | null;
-  serverVapidPublicKey?: string;
   studentId?: string;
   teacherId?: string;
   personCode: string;
@@ -37,8 +35,6 @@ export const MessengerPushCard: React.FC<MessengerPushCardProps> = ({
   lang,
   settings,
   user,
-  portalToken,
-  serverVapidPublicKey,
   studentId,
   teacherId,
   personCode,
@@ -87,9 +83,9 @@ export const MessengerPushCard: React.FC<MessengerPushCardProps> = ({
       }
       try {
         const res = await checkMessengerConnectionStatus({
-          portalToken,
           studentId,
           teacherId,
+          settings,
         });
         if (res) {
           if (res.pageUsername) setLivePageUsername(res.pageUsername);
@@ -114,7 +110,7 @@ export const MessengerPushCard: React.FC<MessengerPushCardProps> = ({
         if (!silent) setCheckingStatus(false);
       }
     },
-    [portalToken, studentId, teacherId, initialConnected, lang, prefillText, onRefresh]
+    [studentId, teacherId, settings, initialConnected, lang, prefillText, onRefresh]
   );
 
   useEffect(() => {
@@ -138,10 +134,8 @@ export const MessengerPushCard: React.FC<MessengerPushCardProps> = ({
       const res = await registerPushForActiveUser({
         settings,
         user,
-        portalToken,
         studentId,
         teacherId,
-        serverVapidPublicKey,
       });
       if (res.ok) {
         setStatusMsg({

@@ -18,16 +18,15 @@ import {
   Check,
 } from 'lucide-react';
 import { doc, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { enqueueOperation } from '../../lib/offlineSync';
-import { pickValidPhone, parsePhoneList } from '../../lib/phone';
 import { hasPermission } from '../../lib/permissions';
 import {
-  formatWhatsappTemplate,
+  formatMessageTemplate,
   getSchoolClassOptions,
   isAnyChannelTemplateEnabled,
-  isWhatsappTemplateEnabled,
-} from '../../lib/whatsappTemplates';
+} from '../../lib/schoolTemplates';
+import { recordGateScanAlertInFirestore } from '../../lib/firestoreMessenger';
 import {
   buildInitialQueueState,
   dispatchMultiChannelNotification,
@@ -59,9 +58,6 @@ interface QrScannerViewProps {
   attendance: AttendanceEvent[];
   evaluations: DailyEvaluation[];
   isOffline: boolean;
-  portalToken?: string | null;
-  serverVapidPublicKey?: string;
-  onPortalSyncSuccess?: () => void | Promise<void>;
   onPendingChanged: () => void | Promise<void>;
   onLocalAttendanceChange?: React.Dispatch<React.SetStateAction<AttendanceEvent[]>>;
 }
@@ -132,9 +128,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
   attendance,
   evaluations,
   isOffline,
-  portalToken,
-  serverVapidPublicKey,
-  onPortalSyncSuccess,
   onPendingChanged,
   onLocalAttendanceChange,
 }) => {
@@ -567,7 +560,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     const msgBn =
       holderType === 'student'
         ? scanMode === 'Entry'
-          ? formatWhatsappTemplate('studentEntryBn', settings, {
+          ? formatMessageTemplate('studentEntryBn', settings, {
               name: tokenRecord.nameBn,
               date: todayStr,
               time: timeLabel,
@@ -577,14 +570,14 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
               roll: tokenRecord.roll,
               studentCode: tokenRecord.studentCode,
             })
-          : formatWhatsappTemplate('studentExitBn', settings, {
+          : formatMessageTemplate('studentExitBn', settings, {
               name: tokenRecord.nameBn,
               date: todayStr,
               time: timeLabel,
               school: settings.nameBn,
               evaluationSummary: exitEvalSummaryBn,
             })
-        : formatWhatsappTemplate('staffScanBn', settings, {
+        : formatMessageTemplate('staffScanBn', settings, {
             name: tokenRecord.nameBn,
             designation: staffRoleLabelBn,
             date: todayStr,
@@ -599,46 +592,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
           ? `Dear Guardian, your child ${tokenRecord.nameEn} entered ${settings.nameEn} on ${todayStr} at ${timeLabel}.`
           : `Dear Guardian, your child ${tokenRecord.nameEn} exited campus at ${timeLabel}.${exitEvalSummaryEn}`
         : `Staff Alert: ${tokenRecord.nameEn} (${staffRoleLabelEn}) recorded ${scanMode} at ${settings.nameEn} on ${todayStr} ${timeLabel}.`;
-
-    const staffAlertTargets: { name: string; phone: string }[] = [];
-    if (holderType !== 'student') {
-      const seenPhones = new Set<string>();
-      const headTeacherRecord = teachers.find(
-        (tch) =>
-          (tch.designationEn || '').toLowerCase().includes('head') ||
-          (tch.designationEn || '').toLowerCase().includes('principal') ||
-          (tch.designationBn || '').includes('প্রধান')
-      );
-      const htPhone = pickValidPhone(
-        settings.headTeacherPhone,
-        headTeacherRecord?.phone,
-        settings.phone
-      );
-      if (htPhone) {
-        seenPhones.add(htPhone);
-        staffAlertTargets.push({
-          name:
-            settings.headTeacherNameBn ||
-            settings.headTeacherNameEn ||
-            headTeacherRecord?.nameBn ||
-            'Head Teacher',
-          phone: htPhone,
-        });
-      }
-      for (const extraPhone of parsePhoneList(settings.staffAlertPhones)) {
-        if (!seenPhones.has(extraPhone)) {
-          seenPhones.add(extraPhone);
-          staffAlertTargets.push({
-            name: lang === 'bn' ? 'নির্ধারিত কর্তৃপক্ষ' : 'Designated Alert Number',
-            phone: extraPhone,
-          });
-        }
-      }
-    }
-    const studentGuardianPhone =
-      holderType === 'student'
-        ? pickValidPhone(student?.guardianWhatsapp, student?.guardianPhone)
-        : '';
 
     const eventTimeIso = new Date(nowMs).toISOString();
     const attendancePayload: Omit<AttendanceEvent, 'id'> = {
@@ -663,14 +616,13 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       recordedBy: user.uid,
     };
 
-    const waTemplateKey =
+    const templateKey =
       holderType === 'student'
         ? scanMode === 'Entry'
           ? 'studentEntryBn'
           : 'studentExitBn'
         : 'staffScanBn';
-    const waTemplateAllowed = isWhatsappTemplateEnabled(waTemplateKey, settings);
-    const anyTemplateAllowed = isAnyChannelTemplateEnabled(waTemplateKey, settings);
+    const anyTemplateAllowed = isAnyChannelTemplateEnabled(templateKey, settings);
     const gateMessageType =
       holderType === 'student'
         ? scanMode === 'Entry'
@@ -688,14 +640,20 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
           eventTime: eventTimeIso,
           deviceId: activeDevice?.id || 'offline_device',
           deviceName: activeDevice?.name || 'Offline Scanner',
-          _portalRawToken: portalToken ? cleanToken : undefined,
-          _portalScanMode: portalToken ? scanMode : undefined,
           _gateAlertMeta: anyTemplateAllowed
             ? {
                 messageType: gateMessageType,
                 studentId: tokenRecord.studentId,
                 studentNameBn: tokenRecord.nameBn,
                 studentNameEn: tokenRecord.nameEn,
+                personType: holderType,
+                className: tokenRecord.className,
+                section: tokenRecord.section,
+                studentCode: tokenRecord.studentCode,
+                designation: staffRoleLabelBn,
+                timeLabel,
+                dateStr: todayStr,
+                evaluationSummary: exitEvalSummaryBn,
                 scanMode,
                 eventId: operationId,
                 eventTime: eventTimeIso,
@@ -726,60 +684,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     }
 
     try {
-      if (portalToken) {
-        const resp = await fetch('/api/portal/qr-scan', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({
-            rawToken: cleanToken,
-            scanMode,
-            eventId: operationId,
-            eventTime: eventTimeIso,
-            deviceId: activeDevice?.id || 'web_scanner',
-            deviceName: activeDevice?.name || 'Web Kiosk Scanner',
-            isLate,
-            isEarlyExit,
-            sendWhatsapp: Boolean(
-              waTemplateAllowed && (holderType === 'student' ? student?.guardianOptIn : staffAlertTargets.length > 0)
-            ),
-            sendAlerts: anyTemplateAllowed,
-            whatsappMessage: msgBn,
-            messageEn: msgEn,
-          }),
-        });
-        const resJson = (await resp.json().catch(() => ({}))) as {
-          ok?: boolean;
-          duplicate?: boolean;
-          error?: string;
-        };
-        if (resp.status === 409 || resJson.duplicate) {
-          playTone('error', soundPreset, soundVolume);
-          setLastResult({
-            ok: false,
-            title: lang === 'bn' ? 'ডুপ্লিকেট স্ক্যান বাতিল হয়েছে' : 'Duplicate Scan Blocked',
-            detail: resJson.error || `${tokenRecord.nameBn} (${tokenRecord.studentCode})`,
-            photoUrl: tokenRecord.photoUrl,
-          });
-          return;
-        }
-        if (!resp.ok || !resJson.ok) {
-          throw new Error(resJson.error || `Server error (${resp.status})`);
-        }
-        await onPortalSyncSuccess?.();
-        playTone('success', soundPreset, soundVolume);
-        setLastResult({
-          ok: true,
-          title: `${lang === 'bn' ? tokenRecord.nameBn : tokenRecord.nameEn} — ${scanMode}`,
-          detail: `${holderType !== 'student' ? `${tokenRecord.designationBn || holderType} · ` : ''}${tokenRecord.className}-${tokenRecord.section} · ${timeLabel}${isLate ? ' (Late)' : ''}${isEarlyExit ? ' (Early Exit)' : ''}`,
-          photoUrl: tokenRecord.photoUrl,
-          exitSummary: holderType === 'student' && scanMode === 'Exit' ? msgBn : undefined,
-        });
-        return;
-      }
-
       const batch = writeBatch(db);
       const now = serverTimestamp();
 
@@ -790,7 +694,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         createdAt: now,
       });
 
-      const queuedNotifs: { id: string; phone: string; message: string }[] = [];
       let primaryMultiNotifId: string | null = null;
       const safeMsgBn = (msgBn || `${tokenRecord.nameBn} — ${scanMode}`).slice(0, 1000);
       const safeMsgEn = (msgEn || `${tokenRecord.nameEn} — ${scanMode}`).slice(0, 1000);
@@ -798,14 +701,11 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
 
       if (holderType === 'student' && anyTemplateAllowed && student?.guardianOptIn) {
         const notifId = `notif_${operationId}`;
-        const qState = buildInitialQueueState(settings, {
-          allowWhatsapp: waTemplateAllowed,
-          hasPhone: Boolean(studentGuardianPhone),
-        });
+        const qState = buildInitialQueueState(settings);
         batch.set(doc(db, 'notification_queue', notifId), {
           eventId: operationId,
           recipientName: (student.guardianName || student.nameBn || 'Guardian').slice(0, 160),
-          recipientPhone: studentGuardianPhone,
+          recipientPhone: (student.guardianPhone || '').slice(0, 40),
           studentId: student.id,
           channel: qState.channel,
           templateType: tplType,
@@ -821,145 +721,65 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
           createdAt: now,
           updatedAt: now,
         });
-        if (waTemplateAllowed && studentGuardianPhone) {
-          queuedNotifs.push({ id: notifId, phone: studentGuardianPhone, message: safeMsgBn });
-        }
         primaryMultiNotifId = notifId;
-      } else if (holderType !== 'student' && anyTemplateAllowed) {
-        if (waTemplateAllowed && staffAlertTargets.length > 0) {
-          staffAlertTargets.forEach((target, idx) => {
-            const notifId = `notif_${operationId}_${idx}`;
-            const qState =
-              idx === 0
-                ? buildInitialQueueState(settings, { allowWhatsapp: true, hasPhone: true })
-                : {
-                    channel: 'WhatsApp' as const,
-                    status: 'Pending' as const,
-                    messengerStatus: 'None' as const,
-                    pushStatus: 'None' as const,
-                    errorReason: '',
-                  };
-            batch.set(doc(db, 'notification_queue', notifId), {
-              eventId: `${operationId}_${idx}`,
-              recipientName: target.name.slice(0, 160),
-              recipientPhone: target.phone.slice(0, 40),
-              studentId: tokenRecord.studentId,
-              channel: qState.channel,
-              templateType: tplType,
-              messageBn: safeMsgBn,
-              messageEn: safeMsgEn,
-              status: qState.status,
-              messengerStatus: qState.messengerStatus,
-              pushStatus: qState.pushStatus,
-              errorReason: '',
-              ownerUid,
-              parentUid: '',
-              createdBy: user.uid,
-              createdAt: now,
-              updatedAt: now,
-            });
-            queuedNotifs.push({ id: notifId, phone: target.phone, message: safeMsgBn });
-            if (idx === 0) primaryMultiNotifId = notifId;
-          });
-        } else if (settings.messengerEnabled || settings.pushEnabled) {
-          const notifId = `notif_${operationId}_ht`;
-          const headChannel = resolveQueueChannelFromFlags({
-            whatsapp: false,
-            messenger: settings.messengerEnabled,
-            push: settings.pushEnabled,
-          });
-          batch.set(doc(db, 'notification_queue', notifId), {
-            eventId: `${operationId}_ht`,
-            recipientName: (
-              settings.headTeacherNameBn ||
-              settings.headTeacherNameEn ||
-              'Head Teacher'
-            ).slice(0, 160),
-            recipientPhone: '',
-            studentId: tokenRecord.studentId,
-            channel: headChannel,
-            templateType: tplType,
-            messageBn: safeMsgBn,
-            messageEn: safeMsgEn,
-            status: 'Pending',
-            messengerStatus: settings.messengerEnabled ? 'Pending' : 'None',
-            pushStatus: settings.pushEnabled ? 'Pending' : 'None',
-            errorReason: '',
-            ownerUid,
-            parentUid: '',
-            createdBy: user.uid,
-            createdAt: now,
-            updatedAt: now,
-          });
-          primaryMultiNotifId = notifId;
-        }
+      } else if (holderType !== 'student' && anyTemplateAllowed && (settings.messengerEnabled || settings.pushEnabled !== false)) {
+        const notifId = `notif_${operationId}_ht`;
+        const headChannel = resolveQueueChannelFromFlags({
+          messenger: settings.messengerEnabled,
+          push: settings.pushEnabled !== false,
+        });
+        batch.set(doc(db, 'notification_queue', notifId), {
+          eventId: `${operationId}_ht`,
+          recipientName: (
+            settings.headTeacherNameBn ||
+            settings.headTeacherNameEn ||
+            'Head Teacher'
+          ).slice(0, 160),
+          recipientPhone: '',
+          studentId: tokenRecord.studentId,
+          channel: headChannel,
+          templateType: tplType,
+          messageBn: safeMsgBn,
+          messageEn: safeMsgEn,
+          status: 'Pending',
+          messengerStatus: settings.messengerEnabled ? 'Pending' : 'None',
+          pushStatus: settings.pushEnabled !== false ? 'Pending' : 'None',
+          errorReason: '',
+          ownerUid,
+          parentUid: '',
+          createdBy: user.uid,
+          createdAt: now,
+          updatedAt: now,
+        });
+        primaryMultiNotifId = notifId;
       }
 
       await batch.commit();
 
-      if (queuedNotifs.length > 0) {
-        const idToken = await auth.currentUser?.getIdToken().catch(() => null);
-        if (idToken) {
-          void Promise.all(
-            queuedNotifs.map(async (q) => {
-              try {
-                const resp = await fetch('/api/whatsapp/dispatch', {
-                  method: 'POST',
-                  headers: {
-                    'Content-Type': 'application/json',
-                    Authorization: `Bearer ${idToken}`,
-                  },
-                  body: JSON.stringify({
-                    to: q.phone,
-                    message: q.message,
-                  }),
-                });
-                const resJson = (await resp.json().catch(() => ({}))) as {
-                  status?: 'Pending' | 'Sent' | 'Failed';
-                  errorReason?: string;
-                };
-                if (resJson.status) {
-                  await updateDoc(doc(db, 'notification_queue', q.id), {
-                    status: resJson.status,
-                    errorReason: (resJson.errorReason || '').slice(0, 300),
-                    updatedAt: serverTimestamp(),
-                  }).catch(() => {});
-                }
-              } catch {
-                // queue item remains Pending for manual retry / WhatsApp link
-              }
-            })
-          );
-        }
-      }
-
-      if (anyTemplateAllowed && (settings.messengerEnabled || settings.pushEnabled)) {
+      if (anyTemplateAllowed && (settings.messengerEnabled || settings.pushEnabled !== false)) {
         if (holderType === 'student' && student && student.guardianOptIn) {
           void dispatchMultiChannelNotification({
             settings,
             targetType: 'student',
             studentId: student.id,
             recipientName: student.guardianName || student.nameBn,
-            recipientPhone: studentGuardianPhone,
+            recipientPhone: student.guardianPhone || '',
             titleBn: scanMode === 'Entry' ? 'স্কুলে প্রবেশ' : 'স্কুল ত্যাগ',
             messageBn: safeMsgBn,
-            skipWhatsapp: true,
             skipCentralAlert: true,
           }).then((mcRes) => {
             if (!primaryMultiNotifId) return;
             const patch: Record<string, unknown> = {
               messengerStatus: mcRes.messengerStatus || (settings.messengerEnabled ? 'Failed' : 'None'),
-              pushStatus: mcRes.pushStatus || (settings.pushEnabled ? 'Failed' : 'None'),
-              updatedAt: serverTimestamp(),
-            };
-            if (!waTemplateAllowed || !studentGuardianPhone) {
-              patch.status =
+              pushStatus: mcRes.pushStatus || (settings.pushEnabled !== false ? 'Failed' : 'None'),
+              status:
                 mcRes.messengerStatus === 'Sent' || mcRes.pushStatus === 'Sent'
                   ? 'Sent'
                   : mcRes.messengerStatus === 'Failed' || mcRes.pushStatus === 'Failed'
                     ? 'Failed'
-                    : 'Pending';
-            }
+                    : 'Pending',
+              updatedAt: serverTimestamp(),
+            };
             void updateDoc(doc(db, 'notification_queue', primaryMultiNotifId), patch).catch(() => {});
           });
         } else if (holderType !== 'student') {
@@ -969,70 +789,52 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
             recipientName: 'Head Teacher',
             titleBn: 'শিক্ষক ও কর্মচারী উপস্থিতি',
             messageBn: safeMsgBn,
-            skipWhatsapp: true,
             skipCentralAlert: true,
           }).then((mcRes) => {
             if (!primaryMultiNotifId) return;
             const patch: Record<string, unknown> = {
               messengerStatus: mcRes.messengerStatus || (settings.messengerEnabled ? 'Failed' : 'None'),
-              pushStatus: mcRes.pushStatus || (settings.pushEnabled ? 'Failed' : 'None'),
-              updatedAt: serverTimestamp(),
-            };
-            if (!waTemplateAllowed || staffAlertTargets.length === 0) {
-              patch.status =
+              pushStatus: mcRes.pushStatus || (settings.pushEnabled !== false ? 'Failed' : 'None'),
+              status:
                 mcRes.messengerStatus === 'Sent' || mcRes.pushStatus === 'Sent'
                   ? 'Sent'
                   : mcRes.messengerStatus === 'Failed' || mcRes.pushStatus === 'Failed'
                     ? 'Failed'
-                    : 'Pending';
-            }
+                    : 'Pending',
+              updatedAt: serverTimestamp(),
+            };
             void updateDoc(doc(db, 'notification_queue', primaryMultiNotifId), patch).catch(() => {});
           });
         }
       }
 
       if (anyTemplateAllowed && (holderType !== 'student' || student?.guardianOptIn !== false)) {
-        void auth?.currentUser
-          ?.getIdToken()
-          .then((fbToken) => {
-            if (!fbToken) return;
-            return fetch('/api/central-messenger/gate-alert', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${fbToken}`,
-              },
-              body: JSON.stringify({
-                messageType: gateMessageType,
-                studentId: tokenRecord.studentId,
-                studentNameBn: tokenRecord.nameBn,
-                studentNameEn: tokenRecord.nameEn,
-                scanMode,
-                eventId: operationId,
-                eventTime: eventTimeIso,
-                messageBn: safeMsgBn,
-                messageEn: safeMsgEn,
-                recipientName:
-                  holderType === 'student'
-                    ? student?.guardianName || tokenRecord.nameBn
-                    : 'Head Teacher',
-                ownerUid,
-                parentUid,
-              }),
-            });
-          })
-          .catch(() => {});
+        void recordGateScanAlertInFirestore({
+          actorUid: user.uid,
+          actorName: user.displayName || user.userId || 'Scanner',
+          actorRole: user.role,
+          settings,
+          studentId: holderType === 'student' ? tokenRecord.studentId : undefined,
+          personType: holderType,
+          personName: lang === 'bn' ? tokenRecord.nameBn : tokenRecord.nameEn,
+          studentCode: tokenRecord.studentCode,
+          className: tokenRecord.className,
+          section: tokenRecord.section,
+          designation: staffRoleLabelBn,
+          eventType: scanMode,
+          timeLabel,
+          dateStr: todayStr,
+          evaluationSummary: exitEvalSummaryBn,
+          eventId: operationId,
+          eventTime: eventTimeIso,
+        }).catch(() => {});
       }
 
       const staffNotifLine =
         holderType !== 'student'
-          ? staffAlertTargets.length > 0
-            ? lang === 'bn'
-              ? `প্রধান শিক্ষক ও নির্ধারিত নম্বরে এলার্ট পাঠানো হয়েছে: ${staffAlertTargets.map((tItem) => `${tItem.name} (${tItem.phone})`).join(', ')}`
-              : `Head Teacher & designated alert queued for: ${staffAlertTargets.map((tItem) => `${tItem.name} (${tItem.phone})`).join(', ')}`
-            : lang === 'bn'
-              ? 'প্রধান শিক্ষক / নির্ধারিত এলার্ট নম্বর সেটিংস থেকে যুক্ত করুন।'
-              : 'Add Head Teacher / designated alert phone numbers in Settings to send scan alerts.'
+          ? lang === 'bn'
+            ? 'প্রধান শিক্ষক ড্যাশবোর্ড ও মেসেঞ্জারে উপস্থিতি এলার্ট পাঠানো হয়েছে।'
+            : 'Head Teacher alert sent via Central Messenger & Push.'
           : undefined;
 
       playTone('success', soundPreset, soundVolume);
@@ -1049,7 +851,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     } catch (err) {
       recentAcceptedScanRef.current.delete(cleanToken);
       recentAcceptedScanRef.current.delete(tokenRecord.studentId);
-      if (effectiveOffline && !portalToken) {
+      if (effectiveOffline) {
         await enqueueOperation({
           type: 'attendance',
           action: 'create',
@@ -1067,16 +869,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         });
         return;
       }
-      if (portalToken) {
-        playTone('error', soundPreset, soundVolume);
-        setLastResult({
-          ok: false,
-          title: lang === 'bn' ? 'স্ক্যান ব্যর্থ হয়েছে' : 'Scan failed',
-          detail: err instanceof Error ? err.message : cleanToken,
-        });
-      } else {
-        handleFirestoreError(err, OperationType.WRITE, 'attendance_events');
-      }
+      handleFirestoreError(err, OperationType.WRITE, 'attendance_events');
     }
   };
   processQrTokenRef.current = processQrToken;
@@ -1355,29 +1148,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         lastSeenAt: new Date().toISOString(),
         createdBy: user.uid,
       };
-      if (portalToken) {
-        const resp = await fetch('/api/portal/scanner-device', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({ docId: id, payload: devicePayload }),
-        });
-        if (!resp.ok) {
-          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errJson.error || 'Failed to register scanner device.');
-        }
-        await onPortalSyncSuccess?.();
-        setSelectedDeviceId(id);
-        setNewDeviceName('');
-        setNewDeviceLocation('');
-        setSelectedHardwareCode('');
-        setScannerSearchNote(null);
-        setScannerSearchOpen(false);
-        return;
-      }
-
       const batch = writeBatch(db);
       const now = serverTimestamp();
       batch.set(doc(db, 'scanner_devices', id), {
@@ -1407,7 +1177,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
           <p className="text-sm text-slate-500 dark:text-slate-400">
             {lang === 'bn'
               ? 'ক্যামেরার সামনে QR কার্ড ধরলেই স্বয়ংক্রিয়ভাবে প্রবেশ/প্রস্থান ও দৈনিক মূল্যায়ন সারাংশ তৈরি হয়'
-              : 'Hold a Student QR ID Card in front of the camera for automatic Entry/Exit recording and Exit Evaluation WhatsApp summary.'}
+              : 'Hold a Student QR ID Card in front of the camera for automatic Entry/Exit recording and Exit Evaluation notification summary.'}
           </p>
         </div>
 
@@ -1605,7 +1375,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
               </div>
               {lastResult.exitSummary && (
                 <p className="text-xs pt-2 border-t border-emerald-200 dark:border-emerald-800 leading-relaxed">
-                  <strong>{lang === 'bn' ? 'WhatsApp বার্তা / এলার্ট:' : 'WhatsApp Alert / Summary:'}</strong>{' '}
+                  <strong>{lang === 'bn' ? 'মেসেঞ্জার/পুশ এলার্ট:' : 'Notification Alert / Summary:'}</strong>{' '}
                   {lastResult.exitSummary}
                 </p>
               )}
@@ -1992,13 +1762,11 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
                 lang={lang}
                 settings={settings}
                 user={user}
-                portalToken={portalToken}
-                serverVapidPublicKey={serverVapidPublicKey}
                 teacherId={linkedTch?.id}
                 personCode={linkedTch?.teacherCode || user.userId || user.uid || ''}
                 personName={linkedTch?.nameEn || linkedTch?.nameBn || user.displayName || user.userId || ''}
                 initialConnected={Boolean(linkedTch?.messengerId)}
-                onRefresh={onPortalSyncSuccess}
+                onRefresh={onPendingChanged}
               />
             );
           })()}

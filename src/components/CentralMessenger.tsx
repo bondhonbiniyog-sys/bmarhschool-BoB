@@ -28,13 +28,24 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import { doc, getDoc, setDoc } from 'firebase/firestore';
+import { db, isFirebaseConfigured } from '../lib/firebase';
+import {
+  markMessengerReadInFirestore,
+  sendCentralMessageInFirestore,
+  toggleBlockUserInFirestore,
+  updateMuteSettingInFirestore,
+  updateNotificationPrefsInFirestore,
+} from '../lib/firestoreMessenger';
 import {
   canInitiatePersonalChat,
   canSendClassBroadcast,
   countUnicodeWords,
   hasClipboardOrDragFiles,
+  makeDirectConversationId,
   MAX_MESSENGER_WORDS,
   MESSENGER_CATEGORY_LIST,
+  sanitizePlainTextDisplay,
   validateTextOnlyMessage,
 } from '../lib/messagePolicy';
 import {
@@ -82,7 +93,6 @@ interface CentralMessengerProps {
   initialCategory?: MessengerCategory;
   initialConversationId?: string;
   onRefresh: (silent?: boolean) => Promise<void>;
-  getAuthHeaders: () => Promise<Record<string, string>>;
 }
 
 type MessengerRoleTab =
@@ -223,7 +233,6 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
   initialCategory = 'all',
   initialConversationId = '',
   onRefresh,
-  getAuthHeaders,
 }) => {
   const isAdminUser = ['super_admin', 'school_admin', 'head_teacher'].includes(user.role);
   const isStudentUser = user.role === 'student';
@@ -307,12 +316,18 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
     serverPrefs?.soundPreset ||
     serverPrefs?.selectedPreset ||
     'default_chime';
+  const rawServerVol =
+    typeof serverPrefs?.volume === 'number'
+      ? serverPrefs.volume > 1
+        ? serverPrefs.volume / 100
+        : serverPrefs.volume
+      : 0.75;
   const soundVolume =
     typeof prefOverride.volume === 'number'
-      ? prefOverride.volume
-      : typeof serverPrefs?.volume === 'number'
-        ? serverPrefs.volume
-        : 0.75;
+      ? prefOverride.volume > 1
+        ? prefOverride.volume / 100
+        : prefOverride.volume
+      : rawServerVol;
   const muteAll =
     prefOverride.muteAll !== undefined ? prefOverride.muteAll : Boolean(serverPrefs?.muteAll);
   const mutedCategories = useMemo(
@@ -668,22 +683,37 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
       markAll?: boolean;
       dismissPopupOnly?: boolean;
     }) => {
-      if (isOffline) return;
+      if (isOffline || !isFirebaseConfigured || !db) return;
       try {
-        const headers = await getAuthHeaders();
-        if (!headers.Authorization) return;
-        await fetch('/api/central-messenger/read', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...headers },
-          body: JSON.stringify(payload),
-        });
+        if (payload.markAll) {
+          const unreadNotifIds = notifications.filter((n) => !n.read).map((n) => n.id);
+          for (let i = 0; i < unreadNotifIds.length; i += 40) {
+            await markMessengerReadInFirestore({
+              actor: user,
+              notificationIds: unreadNotifIds.slice(i, i + 40),
+            });
+          }
+          const unreadConvs = conversations.filter((c) => Number(c.unreadByUid?.[user.uid] || 0) > 0);
+          for (const c of unreadConvs) {
+            await markMessengerReadInFirestore({
+              actor: user,
+              conversationId: c.id,
+            });
+          }
+        } else {
+          await markMessengerReadInFirestore({
+            actor: user,
+            conversationId: payload.conversationId,
+            notificationIds: payload.notificationIds,
+          });
+        }
         notifyMessengerSyncChannel();
         await onRefresh(true);
       } catch {
         // ignore offline
       }
     },
-    [isOffline, getAuthHeaders, onRefresh]
+    [isOffline, notifications, conversations, user, onRefresh]
   );
 
   // Resolve or create direct conversation with a target user without resetting UI state
@@ -706,51 +736,72 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
         }
         return;
       }
+      if (!canInitiatePersonalChat(user.role, target.role, settings.notificationPolicy)) {
+        setStatusNotice({
+          ok: false,
+          text:
+            lang === 'bn'
+              ? 'স্কুলের মেসেজিং নীতিমালা অনুযায়ী এই ভূমিকার সাথে চ্যাট অনুমোদিত নয়।'
+              : 'Your school messaging policy does not permit chatting with this role.',
+        });
+        return;
+      }
+      if (!isFirebaseConfigured || !db || isOffline) {
+        setStatusNotice({
+          ok: false,
+          text: lang === 'bn' ? 'অফলাইন বা নেটওয়ার্ক ত্রুটি।' : 'Network/offline error.',
+        });
+        return;
+      }
       if (openingTargetKeyRef.current === key) return;
       openingTargetKeyRef.current = key;
       setOpeningTarget(true);
       setStatusNotice(null);
       try {
-        const headers = await getAuthHeaders();
-        if (!headers.Authorization) return;
-        const resp = await fetch('/api/central-messenger/conversation', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...headers },
-          body: JSON.stringify({
+        const convId = makeDirectConversationId(user.uid, target.uid);
+        const convRef = doc(db, 'conversations', convId);
+        const convSnap = await getDoc(convRef);
+        if (!convSnap.exists()) {
+          const nowIso = new Date().toISOString();
+          await setDoc(convRef, {
             type: 'direct',
-            targetUid: target.uid,
-            targetRole: target.role,
-            targetName: target.name,
-          }),
-        });
-        const resJson = (await resp.json().catch(() => ({}))) as {
-          ok?: boolean;
-          conversation?: MessengerConversation;
-          error?: string;
-        };
-        if (!resp.ok || !resJson.ok || !resJson.conversation) {
-          setStatusNotice({
-            ok: false,
-            text:
-              resJson.error ||
-              (lang === 'bn' ? 'কথোপকথন শুরু করা যায়নি।' : 'Could not open conversation.'),
+            title: sanitizePlainTextDisplay(
+              `${user.displayName || user.userId || 'User'} ↔ ${target.name}`,
+              150
+            ),
+            participantUids: [user.uid, target.uid],
+            participantNames: {
+              [user.uid]: user.displayName || user.userId || 'User',
+              [target.uid]: target.name,
+            },
+            participantRoles: {
+              [user.uid]: user.role,
+              [target.uid]: target.role,
+            },
+            lastMessageText: '',
+            lastMessageAt: nowIso,
+            lastSenderUid: user.uid,
+            lastSenderName: (user.displayName || user.userId || 'User').slice(0, 160),
+            unreadByUid: {},
+            createdBy: user.uid,
+            createdAt: nowIso,
+            updatedAt: nowIso,
           });
-          return;
         }
-        setSelectedConvId(resJson.conversation.id);
+        setSelectedConvId(convId);
         notifyMessengerSyncChannel();
         await onRefresh(true);
       } catch {
         setStatusNotice({
           ok: false,
-          text: lang === 'bn' ? 'অফলাইন বা নেটওয়ার্ক ত্রুটি।' : 'Network/offline error.',
+          text: lang === 'bn' ? 'কথোপকথন শুরু করা যায়নি।' : 'Could not open conversation.',
         });
       } finally {
         openingTargetKeyRef.current = '';
         setOpeningTarget(false);
       }
     },
-    [conversations, user.uid, isAdminUser, getAuthHeaders, lang, onRefresh, markRead]
+    [conversations, user.uid, user.role, user.displayName, user.userId, isAdminUser, settings.notificationPolicy, isOffline, lang, onRefresh, markRead]
   );
 
   // Sync active tab's selected target to selectedConvId automatically
@@ -1098,20 +1149,20 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
 
     setSending(true);
     try {
-      const headers = await getAuthHeaders();
-      const resp = await fetch('/api/central-messenger/send', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...headers },
-        body: JSON.stringify(payloadBody),
+      const resJson = await sendCentralMessageInFirestore({
+        actor: user,
+        settings,
+        directory,
+        conversationId: isBroadcastMode ? undefined : selectedConv?.id,
+        conversationType: convKind,
+        className: isBroadcastMode ? broadcastClass : undefined,
+        section: isBroadcastMode ? broadcastSection : undefined,
+        includeParentsCopy: isBroadcastMode ? broadcastIncludeParents : undefined,
+        text: check.text,
+        clientMessageId,
       });
-      const resJson = (await resp.json().catch(() => ({}))) as {
-        ok?: boolean;
-        conversation?: MessengerConversation;
-        error?: string;
-        recipientCount?: number;
-      };
-      if (!resp.ok || !resJson.ok) {
-        setComposerError(resJson.error || `Error ${resp.status}`);
+      if (!resJson.ok) {
+        setComposerError(lang === 'bn' ? 'বার্তা পাঠানো যায়নি।' : 'Failed to send message.');
         return;
       }
       await removePendingMessengerMessage(clientMessageId).catch(() => {});
@@ -1121,8 +1172,8 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
           ok: true,
           text:
             lang === 'bn'
-              ? `ক্লাস ব্রডকাস্ট পাঠানো হয়েছে (${resJson.recipientCount || 0} জন প্রাপক)।`
-              : `Class broadcast sent (${resJson.recipientCount || 0} recipients).`,
+              ? `ক্লাস ব্রডকাস্ট পাঠানো হয়েছে (${broadcastRecipientPreview.total} জন প্রাপক)।`
+              : `Class broadcast sent (${broadcastRecipientPreview.total} recipients).`,
         });
       }
       notifyMessengerSyncChannel();
@@ -1153,27 +1204,21 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
     targetRole?: string
   ) => {
     try {
-      const headers = await getAuthHeaders();
-      const resp = await fetch('/api/central-messenger/block', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...headers },
-        body: JSON.stringify({
-          targetUid,
-          targetName: targetName || targetUid,
-          targetRole: targetRole || '',
-          unblock: !block,
-        }),
+      await toggleBlockUserInFirestore({
+        actor: user,
+        targetUid,
+        targetName: targetName || targetUid,
+        targetRole: targetRole || 'user',
+        block,
       });
-      const resJson = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
-      if (!resp.ok || !resJson.ok) {
-        setStatusNotice({ ok: false, text: resJson.error || 'Block action failed' });
-        return;
-      }
       setConfirmBlockTarget(null);
       notifyMessengerSyncChannel();
       await onRefresh(true);
-    } catch {
-      setStatusNotice({ ok: false, text: 'Network error' });
+    } catch (err) {
+      setStatusNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Block action failed',
+      });
     }
   };
 
@@ -1191,23 +1236,32 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
   }) => {
     setPrefOverride((prev) => ({ ...prev, ...patch }));
     try {
-      const headers = await getAuthHeaders();
-      if (!headers.Authorization) return;
-      await fetch('/api/central-messenger/preferences', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...headers },
-        body: JSON.stringify({
-          soundEnabled: patch.soundEnabled !== undefined ? patch.soundEnabled : soundEnabled,
-          soundPreset: patch.soundPreset ?? soundPreset,
-          volume: patch.volume !== undefined ? patch.volume : soundVolume,
-          muteAll: patch.muteAll !== undefined ? patch.muteAll : muteAll,
-          mutedCategories: patch.mutedCategories ?? mutedCategories,
-          themeMode: patch.themeMode ?? themeMode,
-          themeColor: patch.themeColor ?? themeColor,
-          enterToSend: patch.enterToSend !== undefined ? patch.enterToSend : enterToSend,
-          fontSize: patch.fontSize ?? fontSize,
-          showPopups: patch.showPopups !== undefined ? patch.showPopups : showPopups,
-        }),
+      const nextVolFloat = patch.volume !== undefined ? patch.volume : soundVolume;
+      const currentDoc: NotificationPreferenceDoc = serverPrefs || {
+        uid: user.uid,
+        soundEnabled,
+        selectedPreset: soundPreset,
+        soundPreset,
+        volume: Math.round(soundVolume * 100),
+        muteAll,
+        mutedCategories,
+        themeMode,
+        themeColor,
+        enterToSend,
+        fontSize,
+        showPopups,
+        updatedAt: new Date().toISOString(),
+      };
+      await updateNotificationPrefsInFirestore({
+        actorUid: user.uid,
+        current: currentDoc,
+        patch: {
+          ...patch,
+          ...(patch.soundPreset ? { selectedPreset: patch.soundPreset } : {}),
+          ...(patch.volume !== undefined
+            ? { volume: Math.round((nextVolFloat <= 1 ? nextVolFloat * 100 : nextVolFloat)) }
+            : {}),
+        },
       });
       notifyMessengerSyncChannel();
       await onRefresh(true);
@@ -1223,30 +1277,18 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
     durationHours?: number | null
   ) => {
     try {
-      const headers = await getAuthHeaders();
-      if (!headers.Authorization) return;
-      await fetch('/api/central-messenger/preferences', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...headers },
-        body: JSON.stringify({
-          soundEnabled,
-          soundPreset,
-          volume: soundVolume,
-          muteAll,
-          mutedCategories,
-          themeMode,
-          themeColor,
-          enterToSend,
-          fontSize,
-          showPopups,
-          muteTarget: {
-            targetType,
-            targetId,
-            unmute: currentlyMuted,
-            durationMinutes: durationHours ? durationHours * 60 : 0,
-            mutePush: !currentlyMuted,
-          },
-        }),
+      const nextMuted = !currentlyMuted;
+      const mutedUntil =
+        nextMuted && durationHours && durationHours > 0
+          ? new Date(Date.now() + durationHours * 3600_000).toISOString()
+          : undefined;
+      await updateMuteSettingInFirestore({
+        actorUid: user.uid,
+        targetType,
+        targetId,
+        targetLabel: targetId,
+        muted: nextMuted,
+        mutedUntil,
       });
       notifyMessengerSyncChannel();
       await onRefresh(true);
