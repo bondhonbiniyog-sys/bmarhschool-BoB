@@ -1,6 +1,6 @@
 {
   "name": "Provati Bidyapith — School Management System",
-  "description": "Bilingual (Bangla & English) Single-School Management System with Firebase Firestore, Cloudinary media storage, QR Code ID Attendance, Daily Subject Evaluations, Exams, Finance, and Offline-First Sync.",
+  "description": "Bilingual (Bangla & English) Single-School Management System with QR Code ID Attendance, Daily Subject Evaluations, Exams, Finance, Digital Library, and local in-memory demo data.",
   "requestFramePermissions": ["camera"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

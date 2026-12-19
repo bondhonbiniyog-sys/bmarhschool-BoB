@@ -194,7 +194,7 @@ export function summaryCountsSignature(summary?: SchoolSummary | null): string {
   });
 }
 
-export function buildFirestoreSchoolSummaryPayload(
+export function buildSchoolSummaryPayload(
   summary: SchoolSummary,
   updatedByUid: string,
   updatedAtValue: unknown

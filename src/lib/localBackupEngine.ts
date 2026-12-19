@@ -3,11 +3,14 @@ import {
   doc,
   getDoc,
   getDocs,
+  localAuth as auth,
+  localDb as db,
   orderBy,
   query,
   serverTimestamp,
+  verifyCurrentLocalPassword,
   writeBatch,
-} from 'firebase/firestore';
+} from './localStore';
 import { openDB } from 'idb';
 import JSZip from 'jszip';
 import type {
@@ -24,7 +27,6 @@ import {
   resolveEffectiveCloudinaryConfig,
   TARGET_MAX_IMAGE_BYTES,
 } from './cloudinary';
-import { auth, db, reauthenticateCurrentUser } from './firebase';
 
 const BACKUP_DB_NAME = 'school-local-backup-db';
 const BACKUP_DB_VERSION = 1;
@@ -320,11 +322,7 @@ export async function runLocalYearZipBackup(options: {
   onProgress?: (msg: string, pct: number) => void;
 }): Promise<LocalBackupRunResult> {
   const { year, reason, onProgress } = options;
-  if (!db) {
-    throw new Error('Firebase Firestore is not configured.');
-  }
-
-  onProgress?.('Firestore থেকে নির্বাচিত বছরের ডেটা সংগ্রহ করা হচ্ছে...', 10);
+  onProgress?.('লোকাল মেমোরি থেকে নির্বাচিত বছরের ডেটা সংগ্রহ করা হচ্ছে...', 10);
 
   const settingsSnap = await getDoc(doc(db, 'school_settings', 'main')).catch(() => null);
   const settingsData = settingsSnap?.exists()
@@ -621,11 +619,11 @@ export async function restoreFromLocalZipFile(options: {
   mediaReuploaded: number;
 }> {
   const { file, password, onProgress } = options;
-  if (!db || !auth?.currentUser) {
-    throw new Error('Firebase authentication required to restore backups.');
+  if (!auth.currentUser) {
+    throw new Error('Local login required to restore backups.');
   }
 
-  await reauthenticateCurrentUser(password);
+  await verifyCurrentLocalPassword(password);
 
   let safetyBackup: LocalBackupRunResult | undefined;
   if (options.takeSafetyBackupFirst !== false) {
@@ -751,7 +749,7 @@ export async function restoreFromLocalZipFile(options: {
     const [modKey, rows] = modEntries[mIdx];
     const colName = modMap.get(modKey)!;
     onProgress?.(
-      `Firestore-এ রিস্টোর হচ্ছে (${mIdx + 1}/${modEntries.length}: ${modKey})...`,
+      `লোকাল মেমোরিতে রিস্টোর হচ্ছে (${mIdx + 1}/${modEntries.length}: ${modKey})...`,
       60 + Math.round(((mIdx + 1) / Math.max(1, modEntries.length)) * 36)
     );
 
@@ -789,9 +787,6 @@ export async function fetchDeletePreview(options: {
   year: string;
   month: string;
 }): Promise<DeletePreviewSummary> {
-  if (!db) {
-    throw new Error('Firebase Firestore is not initialized.');
-  }
   const modules: DeletePreviewModuleItem[] = [];
   let totalMatchedRecords = 0;
 
@@ -817,7 +812,7 @@ export async function fetchDeletePreview(options: {
     ok: true,
     year: options.year,
     month: options.month,
-    firestoreConnected: true,
+    storeConnected: true,
     totalMatchedRecords,
     matchedMediaCount: 0,
     modules,
@@ -839,13 +834,13 @@ export async function executeVerifiedYearMonthDelete(options: {
     sizeBytes: number;
   };
 }): Promise<{ ok: boolean; historyEntry: DeletionHistoryRecord }> {
-  if (!db || !auth?.currentUser) {
-    throw new Error('Firebase authentication required.');
+  if (!auth.currentUser) {
+    throw new Error('Local authentication required.');
   }
   if (options.confirmText.trim().toUpperCase() !== 'DELETE') {
     throw new Error('Confirmation text must be exactly DELETE.');
   }
-  await reauthenticateCurrentUser(options.password);
+  await verifyCurrentLocalPassword(options.password);
 
   const deletedCounts: Record<string, number> = {};
   let totalDeleted = 0;

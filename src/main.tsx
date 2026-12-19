@@ -2,10 +2,10 @@ import { createRoot } from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
-import { initFirebaseRuntime } from './lib/firebase.ts';
+import './lib/defaultSchoolData';
+import { ensureSeeded } from './lib/localStore';
 
 registerSW({ immediate: true });
+ensureSeeded();
 
-void initFirebaseRuntime().then(() => {
-  createRoot(document.getElementById('root')!).render(<App />);
-});
+createRoot(document.getElementById('root')!).render(<App />);

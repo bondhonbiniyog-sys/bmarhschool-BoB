@@ -11,8 +11,7 @@ import {
   EyeOff,
 } from 'lucide-react';
 import QRCode from 'qrcode';
-import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
-import { createSecondaryFirebaseUser, db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { createLocalUserAccount, doc, handleStoreError, localDb as db, OperationType, serverTimestamp, writeBatch } from '../../lib/localStore';
 import { useT } from '../../i18n/translations';
 import { hasPermission } from '../../lib/permissions';
 import { getSchoolClassOptions } from '../../lib/schoolTemplates';
@@ -464,13 +463,13 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
         ];
 
         if (!editing && qrTokenPayload) {
-          const { id: _dropQrId, ...qrFirestoreFields } = qrTokenPayload;
+          const { id: _dropQrId, ...qrFields } = qrTokenPayload;
           void _dropQrId;
           secondaryWrites.push({
             collection: 'qr_tokens',
             docId: tokenId,
             data: {
-              ...qrFirestoreFields,
+              ...qrFields,
               createdBy: user.uid,
             },
           });
@@ -531,10 +530,11 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
 
       if (trimmedPortalUserId && trimmedPassword.length >= 6) {
         try {
-          const createdStudentAuth = await createSecondaryFirebaseUser(
+          const createdStudentAuth = await createLocalUserAccount(
             trimmedPortalUserId,
             trimmedPassword,
-            form.nameBn.trim() || form.nameEn.trim()
+            form.nameBn.trim() || form.nameEn.trim(),
+            'student'
           );
           privatePayload.ownerUid = createdStudentAuth.uid;
           if (qrTokenPayload) {
@@ -551,7 +551,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
           setFormError(
             authErr instanceof Error
               ? authErr.message
-              : 'Failed to create Firebase Auth account for student.'
+              : 'Failed to create local account for student.'
           );
           setSaving(false);
           return;
@@ -560,10 +560,11 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
 
       if (trimmedParentId && trimmedParentPass.length >= 6) {
         try {
-          const createdParentAuth = await createSecondaryFirebaseUser(
+          const createdParentAuth = await createLocalUserAccount(
             trimmedParentId,
             trimmedParentPass,
-            form.guardianName.trim() || `${form.nameBn.trim()} অভিভাবক`
+            form.guardianName.trim() || `${form.nameBn.trim()} অভিভাবক`,
+            'parent'
           );
           privatePayload.parentUid = createdParentAuth.uid;
           pendingUserDocs.push({
@@ -577,7 +578,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
           setFormError(
             authErr instanceof Error
               ? authErr.message
-              : 'Failed to create Firebase Auth account for guardian.'
+              : 'Failed to create local account for guardian.'
           );
           setSaving(false);
           return;
@@ -587,15 +588,14 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
       const batch = writeBatch(db);
       const now = serverTimestamp();
 
-      const hasFirestoreCreatedAt = Boolean(
-        editing?.createdAt &&
-          typeof (editing.createdAt as { toMillis?: unknown }).toMillis === 'function'
+      const hasCreatedAt = Boolean(
+        editing?.createdAt
       );
 
       privatePayload.updatedAt = now;
       if (editing) {
         privatePayload.createdBy = editing.createdBy || user.uid;
-        privatePayload.createdAt = hasFirestoreCreatedAt ? editing.createdAt : now;
+        privatePayload.createdAt = hasCreatedAt ? editing.createdAt : now;
       } else {
         privatePayload.createdBy = user.uid;
         privatePayload.createdAt = now;
@@ -621,10 +621,10 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
 
       // Ensure active QR token exists for new student
       if (!editing && qrTokenPayload) {
-        const { id: _dropQrId, ...qrFirestoreFields } = qrTokenPayload;
+        const { id: _dropQrId, ...qrFields } = qrTokenPayload;
         void _dropQrId;
         batch.set(doc(db, 'qr_tokens', tokenId), {
-          ...qrFirestoreFields,
+          ...qrFields,
           createdBy: user.uid,
           createdAt: now,
           updatedAt: now,
@@ -688,7 +688,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
         await onPendingChanged?.();
         setShowModal(false);
       } else {
-        handleFirestoreError(err, OperationType.WRITE, 'students');
+        handleStoreError(err, OperationType.WRITE, 'students');
       }
     } finally {
       setSaving(false);
@@ -797,7 +797,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
 
       await batch.commit();
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'qr_tokens');
+      handleStoreError(err, OperationType.WRITE, 'qr_tokens');
     }
   };
 
@@ -864,7 +864,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
         setSelectedStudent(null);
       }
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `students/${stu.id}`);
+      handleStoreError(err, OperationType.DELETE, `students/${stu.id}`);
     }
   };
 

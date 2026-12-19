@@ -10,8 +10,7 @@ import {
   X,
   Check,
 } from 'lucide-react';
-import { doc, getDoc, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
-import { auth, db } from '../../lib/firebase';
+import { doc, getDoc, localAuth as auth, localDb as db, serverTimestamp, updateDoc, writeBatch } from '../../lib/localStore';
 import { enqueueOfflineOperation } from '../../lib/offlineSync';
 import {
   formatMessageTemplate,
@@ -758,7 +757,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
         targetRows.map(({ docId }) => getDoc(doc(db, 'daily_evaluations', docId)).catch(() => null))
       );
 
-      // Step 1: Primary daily_evaluations batch commit (chunked below 500-op Firestore limit)
+      // Step 1: Primary daily_evaluations batch commit
       const CHUNK_SIZE = 350;
       for (let start = 0; start < targetRows.length; start += CHUNK_SIZE) {
         const evalBatch = writeBatch(db);

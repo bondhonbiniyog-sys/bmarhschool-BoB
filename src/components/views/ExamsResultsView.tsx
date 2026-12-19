@@ -10,8 +10,7 @@ import {
   Award,
   Search,
 } from 'lucide-react';
-import { deleteDoc, doc, getDoc, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { deleteDoc, doc, getDoc, handleStoreError, localAuth as auth, localDb as db, OperationType, serverTimestamp, updateDoc, writeBatch } from '../../lib/localStore';
 import { useT } from '../../i18n/translations';
 import {
   formatMessageTemplate,
@@ -357,7 +356,7 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
       const now = serverTimestamp();
 
       if (existingSnap && existingSnap.exists()) {
-        const existingData = existingSnap.data() as ExamMark;
+        const existingData = existingSnap.data() as unknown as ExamMark;
         if (!canPublish && existingData.published) {
           setSaveError(
             lang === 'bn'
@@ -552,7 +551,7 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
         return;
       }
 
-      handleFirestoreError(err, OperationType.WRITE, 'exam_marks');
+      handleStoreError(err, OperationType.WRITE, 'exam_marks');
     } finally {
       setSaving(false);
     }
@@ -719,7 +718,7 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
           : `Published ${drafts.length} mark record(s).`
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, 'exam_marks');
+      handleStoreError(err, OperationType.UPDATE, 'exam_marks');
     } finally {
       setBusyAction(false);
     }
@@ -771,7 +770,7 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
           : `Deleted ${mark.subject} mark entry.`
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `exam_marks/${mark.id}`);
+      handleStoreError(err, OperationType.DELETE, `exam_marks/${mark.id}`);
     } finally {
       setBusyAction(false);
     }

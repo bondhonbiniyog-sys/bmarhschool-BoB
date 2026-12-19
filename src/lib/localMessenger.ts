@@ -5,14 +5,14 @@ import {
   getDoc,
   getDocs,
   limit,
+  localDb as db,
   orderBy,
   query,
   setDoc,
   updateDoc,
   where,
   writeBatch,
-} from 'firebase/firestore';
-import { db } from './firebase';
+} from './localStore';
 import {
   canCreateGroupChat,
   canInitiatePersonalChat,
@@ -50,8 +50,6 @@ import type {
   UserNotificationItem,
 } from '../types/school';
 
-const UI_PREF_STORAGE_KEY = 'bmar_messenger_ui_prefs_v1';
-
 interface MessengerUiPrefs {
   themeMode?: 'auto' | 'light' | 'dark';
   themeColor?: 'emerald' | 'blue' | 'indigo' | 'teal' | 'rose';
@@ -61,27 +59,16 @@ interface MessengerUiPrefs {
   soundPreset?: NotificationPreferenceDoc['soundPreset'];
 }
 
+// Pure in-memory UI prefs per user (resets on refresh)
+const inMemoryUiPrefs = new Map<string, MessengerUiPrefs>();
+
 function getLocalUiPrefs(uid: string): MessengerUiPrefs {
-  if (typeof window === 'undefined') return {};
-  try {
-    const raw = window.localStorage.getItem(`${UI_PREF_STORAGE_KEY}_${uid}`);
-    return raw ? (JSON.parse(raw) as MessengerUiPrefs) : {};
-  } catch {
-    return {};
-  }
+  return inMemoryUiPrefs.get(uid) || {};
 }
 
 function saveLocalUiPrefs(uid: string, prefs: MessengerUiPrefs): void {
-  if (typeof window === 'undefined') return;
-  try {
-    const prev = getLocalUiPrefs(uid);
-    window.localStorage.setItem(
-      `${UI_PREF_STORAGE_KEY}_${uid}`,
-      JSON.stringify({ ...prev, ...prefs })
-    );
-  } catch {
-    // ignore storage quota
-  }
+  const prev = getLocalUiPrefs(uid);
+  inMemoryUiPrefs.set(uid, { ...prev, ...prefs });
 }
 
 function tsToIso(raw: unknown): string {
@@ -224,10 +211,6 @@ export async function loadCentralMessengerBootstrap(params: {
   teachers?: Array<TeacherPrivateRecord | TeacherPublicProfile>;
 }): Promise<CentralMessengerBootstrapResponse> {
   const { actor, settings } = params;
-  if (!db) {
-    throw new Error('Firestore is not initialized.');
-  }
-
   const admin = isAdminRole(actor.role);
   const staff = isStaffRole(actor.role);
 
@@ -320,7 +303,6 @@ export async function loadCentralMessengerBootstrap(params: {
     })
     .sort((a, b) => (b.lastMessageAt || b.updatedAt).localeCompare(a.lastMessageAt || a.updatedAt));
 
-  // Fetch messages for the user's participant conversations when non-admin
   const messageMap = new Map<string, MessengerMessageItem>();
   if (msgSnap) {
     msgSnap.docs.forEach((d) => {
@@ -353,7 +335,7 @@ export async function loadCentralMessengerBootstrap(params: {
             });
           });
         } catch {
-          // ignore single conversation read failure
+          // ignore
         }
       })
     );
@@ -519,7 +501,7 @@ export async function loadCentralMessengerBootstrap(params: {
   };
 }
 
-export async function sendCentralMessageInFirestore(params: {
+export async function sendCentralMessage(params: {
   actor: UserAccount;
   settings: SchoolSettings;
   directory: MessengerDirectoryUser[];
@@ -554,7 +536,7 @@ export async function sendCentralMessageInFirestore(params: {
     if (conversationId) {
       const existingSnap = await getDoc(doc(db, 'conversations', conversationId));
       if (existingSnap.exists()) {
-        const c = existingSnap.data() as MessengerConversation;
+        const c = existingSnap.data() as unknown as MessengerConversation;
         participantUids = c.participantUids || [actor.uid];
         participantNames = c.participantNames || participantNames;
         participantRoles = c.participantRoles || participantRoles;
@@ -564,7 +546,7 @@ export async function sendCentralMessageInFirestore(params: {
     if (!conversationId && params.targetUid) {
       const targetUser = directory.find((u) => u.uid === params.targetUid);
       if (!targetUser) {
-        throw new Error('Recipient account not found in Firestore directory.');
+        throw new Error('Recipient account not found in local directory.');
       }
       if (!canInitiatePersonalChat(actor.role, targetUser.role, policy)) {
         throw new Error('Your school messaging policy does not permit chatting with this role.');
@@ -612,7 +594,7 @@ export async function sendCentralMessageInFirestore(params: {
     if (!existingSnap.exists()) {
       throw new Error('Group conversation not found.');
     }
-    const c = existingSnap.data() as MessengerConversation;
+    const c = existingSnap.data() as unknown as MessengerConversation;
     participantUids = c.participantUids || [actor.uid];
   } else if (params.conversationType === 'class_broadcast') {
     if (!canSendClassBroadcast(actor.role)) {
@@ -700,7 +682,7 @@ export async function sendCentralMessageInFirestore(params: {
         ? 'group'
         : 'class_broadcast';
 
-  const msgPayload = {
+  await setDoc(doc(db, 'messenger_messages', messageId), {
     clientMessageId: params.clientMessageId || messageId,
     conversationId,
     conversationType: params.conversationType,
@@ -716,15 +698,12 @@ export async function sendCentralMessageInFirestore(params: {
     eventTime: nowIso,
     serverSyncTime: nowIso,
     createdAt: nowIso,
-  };
+  });
 
-  await setDoc(doc(db, 'messenger_messages', messageId), msgPayload);
-
-  // Update conversation preview + unread counts
   const convRef = doc(db, 'conversations', conversationId);
   const convSnap = await getDoc(convRef);
   if (convSnap.exists()) {
-    const existing = convSnap.data() as MessengerConversation;
+    const existing = convSnap.data() as unknown as MessengerConversation;
     const nextUnread: Record<string, number> = { ...(existing.unreadByUid || {}) };
     (existing.participantUids || participantUids).forEach((uid) => {
       if (uid !== actor.uid) {
@@ -744,7 +723,7 @@ export async function sendCentralMessageInFirestore(params: {
   return { ok: true, conversationId, messageId };
 }
 
-export async function createGroupInFirestore(params: {
+export async function createGroupConversation(params: {
   actor: UserAccount;
   settings: SchoolSettings;
   directory: MessengerDirectoryUser[];
@@ -817,19 +796,18 @@ export async function createGroupInFirestore(params: {
   return { ok: true, conversationId };
 }
 
-export async function markMessengerReadInFirestore(params: {
+export async function markMessengerRead(params: {
   actor: UserAccount;
   conversationId?: string;
   notificationIds?: string[];
 }): Promise<void> {
-  if (!db) return;
   const nowIso = new Date().toISOString();
 
   if (params.conversationId) {
     const convRef = doc(db, 'conversations', params.conversationId);
     const snap = await getDoc(convRef);
     if (snap.exists()) {
-      const existing = snap.data() as MessengerConversation;
+      const existing = snap.data() as unknown as MessengerConversation;
       const nextUnread = { ...(existing.unreadByUid || {}) };
       nextUnread[params.actor.uid] = 0;
       await updateDoc(convRef, {
@@ -852,7 +830,7 @@ export async function markMessengerReadInFirestore(params: {
   }
 }
 
-export async function toggleBlockUserInFirestore(params: {
+export async function toggleBlockUser(params: {
   actor: UserAccount;
   targetUid: string;
   targetName: string;
@@ -860,7 +838,7 @@ export async function toggleBlockUserInFirestore(params: {
   block: boolean;
   reason?: string;
 }): Promise<void> {
-  if (!db || !params.targetUid || params.targetUid === params.actor.uid) return;
+  if (!params.targetUid || params.targetUid === params.actor.uid) return;
   const blockId = `blk_${params.actor.uid}_${params.targetUid}`.slice(0, 128);
   const ref = doc(db, 'blocked_users', blockId);
   if (params.block) {
@@ -877,7 +855,7 @@ export async function toggleBlockUserInFirestore(params: {
   }
 }
 
-export async function updateNotificationPrefsInFirestore(params: {
+export async function updateNotificationPrefs(params: {
   actorUid: string;
   patch: Partial<NotificationPreferenceDoc>;
   current: NotificationPreferenceDoc;
@@ -898,27 +876,25 @@ export async function updateNotificationPrefsInFirestore(params: {
     soundPreset: merged.selectedPreset || merged.soundPreset,
   });
 
-  if (db) {
-    const preset = merged.selectedPreset || merged.soundPreset || 'default_chime';
-    const validPreset = ['default_chime', 'soft_ping', 'school_bell', 'gentle_drop', 'urgent_alert'].includes(preset)
-      ? preset
-      : 'default_chime';
-    await setDoc(doc(db, 'notification_preferences', params.actorUid), {
-      uid: params.actorUid,
-      soundEnabled: Boolean(merged.soundEnabled),
-      selectedPreset: validPreset,
-      volume: Math.max(0, Math.min(100, Math.round(Number(merged.volume ?? 80)))),
-      muteAll: Boolean(merged.muteAll),
-      ...(merged.muteAllUntil ? { muteAllUntil: merged.muteAllUntil } : {}),
-      categorySoundEnabled: merged.categorySoundEnabled || {},
-      updatedAt: merged.updatedAt,
-    });
-  }
+  const preset = merged.selectedPreset || merged.soundPreset || 'default_chime';
+  const validPreset = ['default_chime', 'soft_ping', 'school_bell', 'gentle_drop', 'urgent_alert'].includes(preset)
+    ? preset
+    : 'default_chime';
+  await setDoc(doc(db, 'notification_preferences', params.actorUid), {
+    uid: params.actorUid,
+    soundEnabled: Boolean(merged.soundEnabled),
+    selectedPreset: validPreset,
+    volume: Math.max(0, Math.min(100, Math.round(Number(merged.volume ?? 80)))),
+    muteAll: Boolean(merged.muteAll),
+    ...(merged.muteAllUntil ? { muteAllUntil: merged.muteAllUntil } : {}),
+    categorySoundEnabled: merged.categorySoundEnabled || {},
+    updatedAt: merged.updatedAt,
+  });
 
   return merged;
 }
 
-export async function updateMuteSettingInFirestore(params: {
+export async function updateMuteSetting(params: {
   actorUid: string;
   targetType: 'conversation' | 'user' | 'category';
   targetId: string;
@@ -926,8 +902,9 @@ export async function updateMuteSettingInFirestore(params: {
   muted: boolean;
   mutedUntil?: string;
 }): Promise<void> {
-  if (!db) return;
-  const muteId = `mute_${params.actorUid}_${params.targetType}_${params.targetId}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  const muteId = `mute_${params.actorUid}_${params.targetType}_${params.targetId}`
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 128);
   await setDoc(doc(db, 'message_mute_settings', muteId), {
     ownerUid: params.actorUid,
     targetType: params.targetType,
@@ -982,7 +959,7 @@ export function previewAnnouncementRecipients(params: {
   }
 }
 
-export async function sendOfficialAnnouncementInFirestore(params: {
+export async function sendOfficialAnnouncement(params: {
   actor: UserAccount;
   settings: SchoolSettings;
   directory: MessengerDirectoryUser[];
@@ -1039,7 +1016,6 @@ export async function sendOfficialAnnouncementInFirestore(params: {
     createdAt: nowIso,
   });
 
-  // Deliver in-app notifications in batches of up to 400 per commit
   recipientUids.slice(0, 350).forEach((uid) => {
     const notifId = `notif_${announcementId}_${uid}`.slice(0, 128);
     batch.set(doc(db, 'user_notifications', notifId), {
@@ -1069,7 +1045,7 @@ export async function sendOfficialAnnouncementInFirestore(params: {
   batch.set(doc(db, 'message_delivery_logs', logId), {
     messageTypeKey: 'official_announcement',
     category: 'official_announcement',
-    channel: params.sendPush ? 'fcm_v1' : 'in_app',
+    channel: params.sendPush ? 'web_push_mock' : 'in_app',
     recipientName: `${recipientUids.length} recipients`,
     title: titleCheck.text.slice(0, 200),
     bodyPreview: bodyCheck.text.slice(0, 350),
@@ -1086,7 +1062,7 @@ export async function sendOfficialAnnouncementInFirestore(params: {
   return { ok: true, recipientCount: recipientUids.length, announcementId };
 }
 
-export async function triggerCentralNotificationInFirestore(params: {
+export async function triggerCentralNotification(params: {
   actorUid?: string;
   actorName?: string;
   actorRole?: string;
@@ -1106,34 +1082,24 @@ export async function triggerCentralNotificationInFirestore(params: {
   showPopup?: boolean;
   pushEnabled?: boolean;
 }): Promise<{ ok: boolean; skipped?: boolean; error?: string }> {
-  if (!db) return { ok: false, error: 'Firestore not initialized' };
-
   try {
     const recipientUids = new Set<string>();
     if (params.targetUid) recipientUids.add(params.targetUid);
 
     if (params.studentId) {
-      try {
-        const stuSnap = await getDoc(doc(db, 'students', params.studentId));
-        if (stuSnap.exists()) {
-          const stu = stuSnap.data() as StudentPrivateRecord;
-          if (stu.ownerUid) recipientUids.add(stu.ownerUid);
-          if (stu.parentUid) recipientUids.add(stu.parentUid);
-        }
-      } catch {
-        // Ignore lookup error
+      const stuSnap = await getDoc(doc(db, 'students', params.studentId));
+      if (stuSnap.exists()) {
+        const stu = stuSnap.data() as unknown as StudentPrivateRecord;
+        if (stu.ownerUid) recipientUids.add(stu.ownerUid);
+        if (stu.parentUid) recipientUids.add(stu.parentUid);
       }
     }
 
     if (params.targetRole) {
-      try {
-        const uSnap = await getDocs(
-          query(collection(db, 'users'), where('role', '==', params.targetRole), limit(25))
-        );
-        uSnap.docs.forEach((d) => recipientUids.add(d.id));
-      } catch {
-        // Non-admin user cannot list users; rely on targetUid/studentId
-      }
+      const uSnap = await getDocs(
+        query(collection(db, 'users'), where('role', '==', params.targetRole), limit(25))
+      );
+      uSnap.docs.forEach((d) => recipientUids.add(d.id));
     }
 
     const nowIso = new Date().toISOString();
@@ -1178,7 +1144,7 @@ export async function triggerCentralNotificationInFirestore(params: {
     batch.set(doc(db, 'message_delivery_logs', logId), {
       messageTypeKey: params.messageType.slice(0, 60),
       category: params.category.slice(0, 60),
-      channel: params.pushEnabled ? 'fcm_v1' : 'in_app',
+      channel: params.pushEnabled ? 'web_push_mock' : 'in_app',
       ...(params.targetUid ? { recipientUid: params.targetUid } : {}),
       recipientName: (params.recipientName || (written > 0 ? `${written} user(s)` : 'In-App')).slice(0, 160),
       ...(params.studentId ? { studentId: params.studentId } : {}),
@@ -1196,11 +1162,11 @@ export async function triggerCentralNotificationInFirestore(params: {
     await batch.commit();
     return { ok: true, skipped: written === 0 };
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'Firestore alert write failed' };
+    return { ok: false, error: err instanceof Error ? err.message : 'Alert write failed' };
   }
 }
 
-export async function recordGateScanAlertInFirestore(params: {
+export async function recordGateScanAlert(params: {
   actorUid?: string;
   actorName?: string;
   actorRole?: string;
@@ -1241,7 +1207,7 @@ export async function recordGateScanAlertInFirestore(params: {
     evaluationSummary: params.evaluationSummary || '',
   });
 
-  await triggerCentralNotificationInFirestore({
+  await triggerCentralNotification({
     actorUid: params.actorUid,
     actorName: params.actorName,
     actorRole: params.actorRole,
@@ -1270,13 +1236,12 @@ export async function recordGateScanAlertInFirestore(params: {
   });
 }
 
-export async function retryDeliveryLogInFirestore(logId: string): Promise<void> {
-  if (!db) return;
+export async function retryDeliveryLog(logId: string): Promise<void> {
   const nowIso = new Date().toISOString();
   const ref = doc(db, 'message_delivery_logs', logId);
   const snap = await getDoc(ref);
   if (!snap.exists()) return;
-  const prev = snap.data() as MessageDeliveryLog;
+  const prev = snap.data() as unknown as MessageDeliveryLog;
   await updateDoc(ref, {
     status: 'Sent',
     errorMessage: '',

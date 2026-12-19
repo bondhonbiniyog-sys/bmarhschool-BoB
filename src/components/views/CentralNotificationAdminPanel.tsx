@@ -23,9 +23,9 @@ import {
 } from '../../lib/schoolTemplates';
 import {
   previewAnnouncementRecipients,
-  retryDeliveryLogInFirestore,
-  sendOfficialAnnouncementInFirestore,
-} from '../../lib/firestoreMessenger';
+  retryDeliveryLog,
+  sendOfficialAnnouncement,
+} from '../../lib/localMessenger';
 import type {
   AnnouncementAudienceType,
   CentralMessengerBootstrapResponse,
@@ -220,7 +220,7 @@ export const CentralNotificationAdminPanel: React.FC<CentralNotificationAdminPan
     }
     setSendingAnn(true);
     try {
-      const resJson = await sendOfficialAnnouncementInFirestore({
+      const resJson = await sendOfficialAnnouncement({
         actor: user,
         settings,
         directory: bootstrap?.directory || [],
@@ -251,7 +251,7 @@ export const CentralNotificationAdminPanel: React.FC<CentralNotificationAdminPan
     } catch (err) {
       setBanner({
         ok: false,
-        text: err instanceof Error ? err.message : 'Error sending announcement to Firestore.',
+        text: err instanceof Error ? err.message : 'Error sending announcement.',
       });
     } finally {
       setSendingAnn(false);
@@ -261,7 +261,7 @@ export const CentralNotificationAdminPanel: React.FC<CentralNotificationAdminPan
   const handleRetryLog = async (logId: string) => {
     setRetryingLogId(logId);
     try {
-      await retryDeliveryLogInFirestore(logId);
+      await retryDeliveryLog(logId);
       setBanner({
         ok: true,
         text: lang === 'bn' ? 'ব্যর্থ বার্তা পুনরায় পাঠানো হয়েছে।' : 'Failed message retried.',

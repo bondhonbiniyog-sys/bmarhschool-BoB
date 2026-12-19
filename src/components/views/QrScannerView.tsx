@@ -17,8 +17,7 @@ import {
   Usb,
   Check,
 } from 'lucide-react';
-import { doc, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { doc, handleStoreError, localDb as db, OperationType, serverTimestamp, updateDoc, writeBatch } from '../../lib/localStore';
 import { enqueueOperation } from '../../lib/offlineSync';
 import { hasPermission } from '../../lib/permissions';
 import {
@@ -26,7 +25,7 @@ import {
   getSchoolClassOptions,
   isAnyChannelTemplateEnabled,
 } from '../../lib/schoolTemplates';
-import { recordGateScanAlertInFirestore } from '../../lib/firestoreMessenger';
+import { recordGateScanAlert } from '../../lib/localMessenger';
 import {
   buildInitialQueueState,
   dispatchMultiChannelNotification,
@@ -809,7 +808,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       }
 
       if (anyTemplateAllowed && (holderType !== 'student' || student?.guardianOptIn !== false)) {
-        void recordGateScanAlertInFirestore({
+        void recordGateScanAlert({
           actorUid: user.uid,
           actorName: user.displayName || user.userId || 'Scanner',
           actorRole: user.role,
@@ -869,7 +868,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         });
         return;
       }
-      handleFirestoreError(err, OperationType.WRITE, 'attendance_events');
+      handleStoreError(err, OperationType.WRITE, 'attendance_events');
     }
   };
   processQrTokenRef.current = processQrToken;
@@ -1163,7 +1162,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       setScannerSearchNote(null);
       setScannerSearchOpen(false);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'scanner_devices');
+      handleStoreError(err, OperationType.WRITE, 'scanner_devices');
     }
   };
 

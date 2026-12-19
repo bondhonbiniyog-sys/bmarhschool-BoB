@@ -144,7 +144,7 @@ export const PERMISSION_CATALOG: PermissionMeta[] = [
     key: 'system_settings',
     labelBn: 'সিস্টেম কনফিগারেশন, নিরাপত্তা ও অনুমতি নিয়ন্ত্রণ',
     labelEn: 'System Config, Security & Role Control',
-    descBn: 'Firebase, Cloudinary, ব্যাকআপ, নিরাপত্তা ও ব্যবহারকারী অনুমতি যোগ/বাতিল',
+    descBn: 'লোকাল ডেটা, Cloudinary, ব্যাকআপ, নিরাপত্তা ও ব্যবহারকারী অনুমতি যোগ/বাতিল',
     descEn: 'Manage system integrations, security, backups, and dynamic role/user permissions',
   },
 ];

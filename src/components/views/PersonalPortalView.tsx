@@ -13,8 +13,7 @@ import {
   MapPin,
   BookOpen,
 } from 'lucide-react';
-import { doc, getDoc, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
-import { auth, db } from '../../lib/firebase';
+import { doc, getDoc, localAuth as auth, localDb as db, serverTimestamp, updateDoc, writeBatch } from '../../lib/localStore';
 import { enqueueOfflineOperation } from '../../lib/offlineSync';
 import { pickValidPhone } from '../../lib/phone';
 import {
@@ -489,7 +488,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
           docIds.map((id) => getDoc(doc(db, 'attendance_events', id)).catch(() => null))
         );
 
-        // Step 1: Primary attendance batch commit (chunked to stay well below Firestore 500-op limit)
+        // Step 1: Primary attendance batch commit
         const now = serverTimestamp();
         const CHUNK_SIZE = 350;
         for (let start = 0; start < attClassStudents.length; start += CHUNK_SIZE) {

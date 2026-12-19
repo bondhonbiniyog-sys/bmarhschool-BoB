@@ -34,35 +34,24 @@ import {
 } from 'lucide-react';
 import {
   collection,
+  createLocalUserAccount,
   deleteDoc,
+  DEMO_LOGIN_ACCOUNTS,
   doc,
   getDoc,
   getDocs,
+  handleStoreError,
   limit,
-  query,
-  serverTimestamp,
-  writeBatch,
-} from 'firebase/firestore';
-import {
-  activeFirebaseConfig,
-  activeFirebaseSource,
-  auth,
-  clearClientFirebaseConfig,
-  createSecondaryFirebaseUser,
-  db,
-  getClientFirebaseHistory,
-  handleFirestoreError,
-  isCustomFirebaseConfig,
-  isFirebaseConfigured,
-  normalizePortalIdentifierToEmail,
+  localAuth,
+  localDb as db,
+  normalizeLocalUsername,
   OperationType,
-  reauthenticateCurrentUser,
-  rollbackClientFirebaseConfig,
-  saveClientFirebaseConfig,
-  testFirebaseConfigConnection,
-  type ClientFirebaseConfigSnapshot,
-  type FirebaseRuntimeConfig,
-} from '../../lib/firebase';
+  query,
+  resetAllLocalData,
+  serverTimestamp,
+  verifyCurrentLocalPassword,
+  writeBatch,
+} from '../../lib/localStore';
 import { useT } from '../../i18n/translations';
 import {
   getCategoryLabel,
@@ -88,7 +77,7 @@ import { CentralNotificationAdminPanel } from './CentralNotificationAdminPanel';
 import {
   cleanMessengerPageUsername,
   dispatchMultiChannelNotification,
-  linkGuardianMessengerInFirestore,
+  linkGuardianMessenger,
   type DeliveryChannelStatus,
 } from '../../lib/notifications';
 import {
@@ -150,12 +139,7 @@ interface SettingsAndLogsViewProps {
     messengerReady?: boolean;
     pushReady?: boolean;
     vapidPublicKey?: string;
-    firebasePushConfig?: SchoolSettings['pushConfig'];
-    firebaseConfigured?: boolean;
-    firebaseSource?: 'ui_override' | 'env' | 'setup_required';
-    superAdminConfigured?: boolean;
     envSources?: {
-      firebase?: boolean;
       cloudinary?: boolean;
       push?: boolean;
       messenger?: boolean;
@@ -170,12 +154,7 @@ interface SettingsAndLogsViewProps {
     messengerReady?: boolean;
     pushReady?: boolean;
     vapidPublicKey?: string;
-    firebasePushConfig?: SchoolSettings['pushConfig'];
-    firebaseConfigured?: boolean;
-    firebaseSource?: 'ui_override' | 'env' | 'setup_required';
-    superAdminConfigured?: boolean;
     envSources?: {
-      firebase?: boolean;
       cloudinary?: boolean;
       push?: boolean;
       messenger?: boolean;
@@ -242,7 +221,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
   } | null>(null);
 
   const [subTab, setSubTab] = useState<
-    'general' | 'integrations' | 'firebase' | 'messageQueue' | 'messenger' | 'centralMessenger' | 'roles' | 'audit'
+    'general' | 'integrations' | 'demoMode' | 'messageQueue' | 'messenger' | 'centralMessenger' | 'roles' | 'audit'
   >('general');
   const [form, setForm] = useState<SchoolSettings>({
     ...settings,
@@ -293,7 +272,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
   } | null>(null);
   const [messengerLinkCopied, setMessengerLinkCopied] = useState(false);
 
-  // Facebook Messenger Logs & Mapping state (Firestore-backed)
+  // Facebook Messenger Logs & Mapping state (in-memory store)
   const [messengerHistoryFilter, setMessengerHistoryFilter] = useState<'all' | 'Sent' | 'Failed' | 'Pending' | 'inbound'>('all');
   const [messengerHistorySearch, setMessengerHistorySearch] = useState('');
   const [linkPsid, setLinkPsid] = useState('');
@@ -303,7 +282,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
   const [linkBusy, setLinkBusy] = useState(false);
   const [linkFeedback, setLinkFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
-  // Client-side Integration Form (Cloudinary + FCM Push)
+  // Client-side Integration Form (Cloudinary + Mock Push)
   const [integForm, setIntegForm] = useState({
     cloudinaryCloudName: settings.cloudinaryCloudName || '',
     cloudinaryUploadPreset: settings.cloudinaryUploadPreset || '',
@@ -319,21 +298,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     mode?: string;
     message: string;
   } | null>(null);
-
-  // Super Admin Firebase Config State
-  const [fbForm, setFbForm] = useState<FirebaseRuntimeConfig>({
-    ...activeFirebaseConfig,
-  });
-  const [fbSnippet, setFbSnippet] = useState('');
-  const [fbTesting, setFbTesting] = useState(false);
-  const [fbTestResult, setFbTestResult] = useState<{
-    ok: boolean;
-    message: string;
-  } | null>(null);
-  const [fbHistory, setFbHistory] = useState<ClientFirebaseConfigSnapshot[]>(() =>
-    getClientFirebaseHistory()
-  );
-  const [cfJsonCopied, setCfJsonCopied] = useState(false);
+  const [demoResetDone, setDemoResetDone] = useState(false);
 
   // Super Admin Password Re-Verification Modal State
   const [reauthModal, setReauthModal] = useState<{
@@ -381,14 +346,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     });
   }, [settings]);
 
-  useEffect(() => {
-    if (subTab === 'firebase') {
-      setFbHistory(getClientFirebaseHistory());
-    }
-  }, [subTab]);
-
   const syncUsersDirectory = async (manual = false) => {
-    if (!isFirebaseConfigured || !db) return;
     setUserSyncLoading(true);
     try {
       const snap = await getDocs(query(collection(db, 'users'), limit(500)));
@@ -400,12 +358,12 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
           ok: true,
           text:
             lang === 'bn'
-              ? `Firestore থেকে ব্যবহারকারী তালিকা সিঙ্ক সম্পন্ন হয়েছে (${users.length} জন)।`
-              : `User directory synced from Firestore (${users.length} users).`,
+              ? `লোকাল স্টোর থেকে ব্যবহারকারী তালিকা সিঙ্ক সম্পন্ন হয়েছে (${users.length} জন)।`
+              : `User directory synced from local store (${users.length} users).`,
         });
       }
     } catch {
-      // ignore transient Firestore error
+      // ignore transient error
     } finally {
       setUserSyncLoading(false);
     }
@@ -707,7 +665,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     setSaving(true);
     setStatusMessage(null);
     try {
-      await reauthenticateCurrentUser(reauthPass);
+      await verifyCurrentLocalPassword(reauthPass);
       const cleanCloudName = integForm.cloudinaryCloudName.trim();
       const cleanPreset = integForm.cloudinaryUploadPreset.trim();
       const baseSettings = buildSettingsPayload();
@@ -755,8 +713,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         ok: true,
         text:
           lang === 'bn'
-            ? 'Cloudinary ও Push কনফিগারেশন নিরাপদভাবে Firestore-এ সংরক্ষিত হয়েছে।'
-            : 'Cloudinary & Push configuration saved to Firestore.',
+            ? 'Cloudinary ও Push কনফিগারেশন সেশন মেমোরিতে সংরক্ষিত হয়েছে।'
+            : 'Cloudinary & Push configuration saved in session memory.',
       });
     } finally {
       setSaving(false);
@@ -801,40 +759,14 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         return;
       }
 
-      const idToken = await auth.currentUser?.getIdToken().catch(() => null);
-      if (idToken) {
-        const resp = await fetch('/api/cloudinary/sign', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`,
-          },
-          body: JSON.stringify({ folder: 'school/test' }),
-        }).catch(() => null);
-        const ctype = resp?.headers.get('content-type') || '';
-        if (resp && resp.ok && ctype.includes('application/json')) {
-          setCloudinaryStatus('connected');
-          setCloudinaryTestResult({
-            ok: true,
-            status: 'connected',
-            mode: 'signed',
-            message:
-              lang === 'bn'
-                ? 'Signed Cloudinary API রুট সক্রিয় রয়েছে।'
-                : 'Signed Cloudinary API endpoint is active.',
-          });
-          return;
-        }
-      }
-
       setCloudinaryStatus('not_configured');
       setCloudinaryTestResult({
         ok: false,
         status: 'not_configured',
         message:
           lang === 'bn'
-            ? 'সরাসরি ব্রাউজার আপলোডের জন্য Cloud Name ও Unsigned Upload Preset দিন।'
-            : 'Provide Cloud Name and Unsigned Upload Preset for direct browser uploads.',
+            ? 'কোনো Cloudinary কী সেট না থাকলেও লোকাল প্রিভিউ মোডে ছবি ও PDF কাজ করবে।'
+            : 'No Cloudinary preset set. Local preview mode handles images and PDFs automatically.',
       });
     } catch (err) {
       setCloudinaryStatus('configuration_error');
@@ -846,231 +778,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     } finally {
       setCloudinaryTesting(false);
     }
-  };
-
-  const handleParseSnippet = () => {
-    const extract = (key: string): string => {
-      const regex = new RegExp(`["']?${key}["']?\\s*:\\s*["']([^"']+)["']`);
-      return fbSnippet.match(regex)?.[1]?.trim() || '';
-    };
-    const apiKey = extract('apiKey');
-    const authDomain = extract('authDomain');
-    const projectId = extract('projectId');
-    const storageBucket = extract('storageBucket');
-    const messagingSenderId = extract('messagingSenderId');
-    const appId = extract('appId');
-    const measurementId = extract('measurementId');
-    const firestoreDatabaseId = extract('firestoreDatabaseId') || '(default)';
-
-    if (!apiKey || !projectId || !appId) {
-      setFbTestResult({
-        ok: false,
-        message:
-          lang === 'bn'
-            ? 'সঠিক Firebase config JSON বা JS object পেস্ট করুন।'
-            : 'Could not detect apiKey, projectId, and appId in the pasted snippet.',
-      });
-      return;
-    }
-
-    setFbForm({
-      apiKey,
-      authDomain: authDomain || `${projectId}.firebaseapp.com`,
-      projectId,
-      storageBucket,
-      messagingSenderId,
-      appId,
-      measurementId,
-      firestoreDatabaseId,
-    });
-    setFbTestResult({
-      ok: true,
-      message:
-        lang === 'bn'
-          ? 'Firebase কনফিগারেশন ফিল্ডগুলো স্বয়ংক্রিয়ভাবে পূরণ হয়েছে।'
-          : 'Parsed Firebase fields successfully. Run Test Connection before saving.',
-    });
-  };
-
-  const handleTestFirebase = async () => {
-    setFbTesting(true);
-    setFbTestResult(null);
-    const res = await testFirebaseConfigConnection(fbForm);
-    setFbTestResult(res);
-    setFbTesting(false);
-  };
-
-  const handleCopyCloudflareFirebaseJson = async () => {
-    const payload = {
-      projectId: fbForm.projectId.trim(),
-      appId: fbForm.appId.trim(),
-      apiKey: fbForm.apiKey.trim(),
-      authDomain: fbForm.authDomain.trim(),
-      firestoreDatabaseId: fbForm.firestoreDatabaseId.trim() || '(default)',
-      storageBucket: fbForm.storageBucket?.trim() || '',
-      messagingSenderId: fbForm.messagingSenderId?.trim() || '',
-      measurementId: fbForm.measurementId?.trim() || '',
-    };
-    try {
-      await navigator.clipboard.writeText(JSON.stringify(payload));
-      setCfJsonCopied(true);
-      window.setTimeout(() => setCfJsonCopied(false), 2500);
-    } catch {
-      setStatusMessage({
-        ok: false,
-        text: lang === 'bn' ? 'ক্লিপবোর্ডে কপি করা যায়নি।' : 'Unable to copy to clipboard.',
-      });
-    }
-  };
-
-  const executeSaveFirebase = async (reauthPass: string) => {
-    setSaving(true);
-    setStatusMessage(null);
-    try {
-      await reauthenticateCurrentUser(reauthPass);
-      const nextHistory = saveClientFirebaseConfig(fbForm, user.email || user.uid);
-      setFbHistory(nextHistory);
-
-      if (db && isFirebaseConfigured) {
-        const batch = writeBatch(db);
-        batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
-          action: 'SWITCH_FIREBASE_CONFIG',
-          module: 'firebase_config',
-          targetId: fbForm.projectId.trim(),
-          summary: `Switched active Firebase project to ${fbForm.projectId.trim()} (DB: ${fbForm.firestoreDatabaseId || '(default)'})`,
-          actorUid: user.uid,
-          actorEmail: user.email,
-          actorRole: user.role,
-          createdAt: serverTimestamp(),
-        });
-        await batch.commit().catch(() => {});
-      }
-
-      window.location.reload();
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleSaveFirebase = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!canManageSystem) return;
-    if (
-      !fbForm.projectId.trim() ||
-      !fbForm.apiKey.trim() ||
-      !fbForm.appId.trim() ||
-      !fbForm.authDomain.trim()
-    ) {
-      setFbTestResult({
-        ok: false,
-        message:
-          lang === 'bn'
-            ? 'projectId, apiKey, appId ও authDomain অবশ্যই পূরণ করতে হবে।'
-            : 'projectId, apiKey, appId, and authDomain are required.',
-      });
-      return;
-    }
-    openSuperAdminReauthModal({
-      title:
-        lang === 'bn'
-          ? 'Firebase কনফিগারেশন পরিবর্তনে পাসওয়ার্ড যাচাই'
-          : 'Confirm Super Admin Password to Switch Firebase',
-      description:
-        lang === 'bn'
-          ? `নতুন প্রজেক্ট "${fbForm.projectId.trim()}" সক্রিয় করা হবে। বর্তমান কনফিগারেশন স্বয়ংক্রিয়ভাবে Rollback ব্যাকআপে সংরক্ষিত থাকবে এবং কোনো কী GitHub-এ যাবে না।`
-          : `Active Firebase project will switch to "${fbForm.projectId.trim()}". Your previous configuration stays backed up locally for one-click rollback and is never written to GitHub.`,
-      confirmLabel:
-        lang === 'bn' ? 'পাসওয়ার্ড যাচাই ও পরিবর্তন করুন' : 'Verify & Switch Firebase',
-      onConfirm: executeSaveFirebase,
-    });
-  };
-
-  const executeRollbackFirebase = async (snapshotId: string, reauthPass: string) => {
-    setSaving(true);
-    setStatusMessage(null);
-    try {
-      await reauthenticateCurrentUser(reauthPass);
-      const restored = rollbackClientFirebaseConfig(snapshotId, user.email || user.uid);
-      setFbHistory(getClientFirebaseHistory());
-      if (db && isFirebaseConfigured) {
-        const batch = writeBatch(db);
-        batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
-          action: 'ROLLBACK_FIREBASE_CONFIG',
-          module: 'firebase_config',
-          targetId: restored.projectId,
-          summary: `Rolled back Firebase project to ${restored.projectId}`,
-          actorUid: user.uid,
-          actorEmail: user.email,
-          actorRole: user.role,
-          createdAt: serverTimestamp(),
-        });
-        await batch.commit().catch(() => {});
-      }
-      window.location.reload();
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleRollbackFirebase = (snapshot: ClientFirebaseConfigSnapshot) => {
-    if (!canManageSystem) return;
-      const projectIdLabel = snapshot.config.projectId;
-      const dbIdLabel = snapshot.config.firestoreDatabaseId || '(default)';
-      openSuperAdminReauthModal({
-        title:
-          lang === 'bn'
-            ? 'আগের Firebase কনফিগারেশনে ফিরে যান (Rollback)'
-            : 'Rollback to Previous Firebase Configuration',
-        description:
-          lang === 'bn'
-            ? `প্রজেক্ট "${projectIdLabel}" (DB: ${dbIdLabel}) পুনরুদ্ধার করতে Super Admin পাসওয়ার্ড নিশ্চিত করুন।`
-            : `Confirm your Super Admin password to restore "${projectIdLabel}" (DB: ${dbIdLabel}).`,
-        confirmLabel: lang === 'bn' ? 'যাচাই ও Rollback করুন' : 'Verify & Rollback',
-        onConfirm: (pass) => executeRollbackFirebase(snapshot.id, pass),
-      });
-    };
-
-    const executeResetFirebase = async (reauthPass: string) => {
-      setSaving(true);
-      try {
-        await reauthenticateCurrentUser(reauthPass);
-        clearClientFirebaseConfig();
-        setFbHistory(getClientFirebaseHistory());
-      if (db && isFirebaseConfigured) {
-        const batch = writeBatch(db);
-        batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
-          action: 'RESET_FIREBASE_CONFIG',
-          module: 'firebase_config',
-          targetId: 'env_default',
-          summary: 'Cleared browser Firebase override and reverted to build environment config',
-          actorUid: user.uid,
-          actorEmail: user.email,
-          actorRole: user.role,
-          createdAt: serverTimestamp(),
-        });
-        await batch.commit().catch(() => {});
-      }
-      window.location.reload();
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleResetFirebase = () => {
-    if (!canManageSystem) return;
-    openSuperAdminReauthModal({
-      title:
-        lang === 'bn'
-          ? 'ডিফল্ট Environment Firebase-এ ফিরে যান'
-          : 'Reset to Build Environment Firebase',
-      description:
-        lang === 'bn'
-          ? 'ব্রাউজারের কাস্টম Firebase ওভাররাইড মুছে বিল্ড-টাইম এনভায়রনমেন্ট কনফিগারেশনে ফিরে যাবে (পূর্ববর্তী ব্যাকআপ Rollback তালিকায় থাকবে)।'
-          : 'Clears the browser custom override and reverts to the build environment Firebase config (previous config stays in Rollback history).',
-      confirmLabel: lang === 'bn' ? 'যাচাই ও রিসেট করুন' : 'Verify & Reset',
-      danger: true,
-      onConfirm: executeResetFirebase,
-    });
   };
 
   const isTargetPrimarySuperAdmin = (targetUser: UserAccount): boolean =>
@@ -1169,8 +876,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     const lower = raw.toLowerCase();
     if (lower.includes('permission') || lower.includes('insufficient')) {
       return lang === 'bn'
-        ? `অনুমতি সমস্যা (Missing or insufficient permissions): Firebase Console-এ আপডেট করা firestore.rules Publish করা আছে কিনা এবং আপনার অ্যাকাউন্ট (${user.uid}) Admin/Primary Super Admin হিসেবে অনুমোদিত কিনা যাচাই করুন।`
-        : `Missing or insufficient permissions. Verify the latest firestore.rules are published in Firebase Console and your account (${user.uid}) is authorized as Admin/Primary Super Admin.`;
+        ? `অনুমতি সমস্যা: আপনার অ্যাকাউন্ট (${user.uid}) Admin/Super Admin হিসেবে অনুমোদিত কিনা যাচাই করুন।`
+        : `Missing or insufficient permissions. Verify your account (${user.uid}) has Admin access.`;
     }
     return raw || (lang === 'bn' ? 'রোল আপডেট করতে সমস্যা হয়েছে।' : 'Failed to update role.');
   };
@@ -1335,7 +1042,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             : `${targetUser.displayName} is now ${nextStatus}.`,
       });
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `users/${targetUser.uid}`);
+      handleStoreError(err, OperationType.UPDATE, `users/${targetUser.uid}`);
     } finally {
       setStatusBusyUid(null);
     }
@@ -1671,7 +1378,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         return;
       }
 
-      // Guarded School Admin Firestore fallback for userPermissionOverrides only
+      // Guarded School Admin local store fallback for userPermissionOverrides only
       const batch = writeBatch(db);
       const now = serverTimestamp();
       batch.update(doc(db, 'school_settings', 'main'), {
@@ -1773,15 +1480,15 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             : `Deleted user ${targetUser.displayName} (${targetUser.email}).`,
       });
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `users/${targetUser.uid}`);
+      handleStoreError(err, OperationType.DELETE, `users/${targetUser.uid}`);
     } finally {
       setSaving(false);
     }
   };
 
-  const handleCreateFirebaseUser = async (e: React.FormEvent) => {
+  const handleCreateLocalUser = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canMutateUsers || !auth.currentUser) return;
+    if (!canMutateUsers || !localAuth.currentUser) return;
 
     const cleanId = fbNewIdentifier.trim();
     const cleanName = fbNewName.trim().slice(0, 160);
@@ -1818,7 +1525,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
       return;
     }
 
-    const normalizedNewEmail = normalizePortalIdentifierToEmail(cleanId).email.toLowerCase();
+    const normalizedNewEmail = normalizeLocalUsername(cleanId).toLowerCase();
     const duplicateLocal = [...usersList, ...syncedUsers].some(
       (u) => String(u.email || '').trim().toLowerCase() === normalizedNewEmail
     );
@@ -1837,7 +1544,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     setFbUserFeedback(null);
     try {
       const displayName = cleanName || cleanId.split('@')[0] || 'School User';
-      const created = await createSecondaryFirebaseUser(cleanId, fbNewPassword, displayName);
+      const created = await createLocalUserAccount(cleanId, fbNewPassword, displayName);
 
       const batch = writeBatch(db);
       const now = serverTimestamp();
@@ -1908,8 +1615,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         assignmentStatus: nextAssignmentStatus,
         isPrimarySuperAdmin: false,
         accountStatus: 'active',
-        emailVerified: false,
-        providerId: 'password',
+        emailVerified: true,
+        providerId: 'local_password',
         linkedStudentId,
         linkedStudentIds,
         linkedTeacherId,
@@ -1927,10 +1634,10 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
       }
 
       batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
-        action: 'CREATE_FIREBASE_USER',
+        action: 'CREATE_LOCAL_USER',
         module: 'users',
         targetId: created.uid,
-        summary: `Created Firebase user ${created.email} (${fbNewRole})`.slice(0, 500),
+        summary: `Created local user ${created.email} (${fbNewRole})`.slice(0, 500),
         actorUid: user.uid,
         actorEmail: user.email,
         actorRole: user.role,
@@ -1949,8 +1656,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         ok: true,
         text:
           lang === 'bn'
-            ? `নতুন Firebase ব্যবহারকারী "${displayName}" (${created.email}) সফলভাবে যোগ হয়েছে।`
-            : `Firebase user "${displayName}" (${created.email}) created successfully.`,
+            ? `নতুন ব্যবহারকারী "${displayName}" (${created.userId || created.email}) সফলভাবে যোগ হয়েছে।`
+            : `Local user "${displayName}" (${created.userId || created.email}) created successfully.`,
       });
     } catch (err) {
       const code = (err as { code?: string })?.code || '';
@@ -1958,8 +1665,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
       if (code === 'auth/email-already-in-use') {
         msg =
           lang === 'bn'
-            ? 'এই User ID বা Email দিয়ে ইতিমধ্যে Firebase User তৈরি করা আছে।'
-            : 'A Firebase user with this Email/User ID already exists.';
+            ? 'এই User ID বা Email দিয়ে ইতিমধ্যে একটি অ্যাকাউন্ট তৈরি করা আছে।'
+            : 'A local user with this Email/User ID already exists.';
       } else if (code === 'auth/weak-password') {
         msg =
           lang === 'bn'
@@ -1970,11 +1677,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
           lang === 'bn'
             ? 'User ID বা Email ফরম্যাট সঠিক নয়।'
             : 'Invalid Email/User ID format.';
-      } else if (code === 'auth/operation-not-allowed') {
-        msg =
-          lang === 'bn'
-            ? 'Firebase Console-এ Email/Password Sign-in চালু নেই।'
-            : 'Email/Password sign-in is not enabled in Firebase Authentication.';
       }
       setFbUserFeedback({ ok: false, text: msg });
     } finally {
@@ -2013,7 +1715,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     try {
       await deleteDoc(doc(db, 'notification_queue', item.id));
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `notification_queue/${item.id}`);
+      handleStoreError(err, OperationType.DELETE, `notification_queue/${item.id}`);
     }
   };
 
@@ -2034,7 +1736,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         text: lang === 'bn' ? 'মেসেজ কিউ (Message Queue) খালি করা হয়েছে।' : 'Message Queue cleared.',
       });
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, 'notification_queue');
+      handleStoreError(err, OperationType.DELETE, 'notification_queue');
     } finally {
       setSaving(false);
     }
@@ -2045,7 +1747,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     try {
       await deleteDoc(doc(db, 'audit_logs', logItem.id));
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `audit_logs/${logItem.id}`);
+      handleStoreError(err, OperationType.DELETE, `audit_logs/${logItem.id}`);
     }
   };
 
@@ -2066,7 +1768,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         text: lang === 'bn' ? 'সকল অডিট লগ মুছে ফেলা হয়েছে।' : 'All audit logs deleted.',
       });
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, 'audit_logs');
+      handleStoreError(err, OperationType.DELETE, 'audit_logs');
     } finally {
       setSaving(false);
     }
@@ -2117,7 +1819,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
       else if (nextMessengerStatus === 'Pending' || nextPushStatus === 'Pending') nextStatus = 'Pending';
       else if (nextMessengerStatus === 'Failed' || nextPushStatus === 'Failed') nextStatus = 'Failed';
 
-      if (auth.currentUser) {
+      if (localAuth.currentUser) {
         const batch = writeBatch(db);
         batch.update(doc(db, 'notification_queue', item.id), {
           status: nextStatus,
@@ -2128,7 +1830,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         await batch.commit();
       }
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `notification_queue/${item.id}`);
+      handleStoreError(err, OperationType.UPDATE, `notification_queue/${item.id}`);
     } finally {
       setRetryingQueueId(null);
     }
@@ -2142,8 +1844,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         </h1>
         <p className="text-sm text-slate-500 dark:text-slate-400">
           {lang === 'bn'
-            ? 'স্কুল প্রোফাইল, Cloudinary ও FCM ইন্টিগ্রেশন, Firebase ব্যবস্থা, রোল ও অডিট লগ'
-            : 'School profile, Cloudinary & FCM integrations, Firebase system setup, RBAC roles, and audit logs.'}
+            ? 'স্কুল প্রোফাইল, মিডিয়া ও পুশ সেটিংস, লোকাল ডেমো মোড, রোল ও অডিট লগ'
+            : 'School profile, media & push settings, local demo mode, RBAC roles, and audit logs.'}
         </p>
       </div>
 
@@ -2157,8 +1859,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
               canManageSystem,
             ],
             [
-              'firebase',
-              lang === 'bn' ? 'Firebase কনফিগ' : 'Firebase Config',
+              'demoMode',
+              lang === 'bn' ? 'ডেমো মোড ও ডেটা' : 'Demo Mode & Data',
               canManageSystem,
             ],
             ['messageQueue', lang === 'bn' ? 'মেসেজ কিউ' : 'Message Queue', canManageSettings],
@@ -2862,8 +2564,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                   </h3>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
                     {lang === 'bn'
-                      ? 'যে সকল চ্যানেল চালু (ON) থাকবে, নিচের তৈরি করা একই ফরম্যাটের মেসেজ Firestore এবং পুশ অ্যালার্টে পাঠানো হবে।'
-                      : 'Whichever channels are ON below will deliver the same formatted template alerts via Firestore and Push.'}
+                      ? 'যে সকল চ্যানেল চালু (ON) থাকবে, নিচের তৈরি করা একই ফরম্যাটের মেসেজ ইন-অ্যাপ ইনবক্স এবং পুশ অ্যালার্টে পাঠানো হবে।'
+                      : 'Whichever channels are ON below will deliver the same formatted template alerts via in-app inbox and simulated push.'}
                   </p>
                 </div>
               </div>
@@ -2895,9 +2597,9 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
 
               <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-2">
                 <div>
-                  <p className="font-bold text-slate-900 dark:text-white">Push Notification (FCM)</p>
+                  <p className="font-bold text-slate-900 dark:text-white">Push Notification (Preview)</p>
                   <p className="text-[11px] text-slate-500">
-                    {lang === 'bn' ? 'ব্রাউজার বন্ধ থাকলেও ফায়ারবেস অ্যালার্ট' : 'Firebase Cloud Messaging push alerts'}
+                    {lang === 'bn' ? 'সিমুলেটেড ইন-অ্যাপ পুশ অ্যালার্ট' : 'Simulated in-app push alerts'}
                   </p>
                 </div>
                 <button
@@ -2914,7 +2616,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
               </div>
             </div>
 
-            {/* Channel Inputs: Messenger Page Username + Firebase Push Settings */}
+            {/* Channel Inputs: Messenger Page Username + Push Settings */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-2 border-t border-slate-200 dark:border-slate-800">
               <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
@@ -2972,18 +2674,16 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                 <div className="flex items-center justify-between gap-2">
                   <p className="font-bold text-slate-900 dark:text-white">
                     {lang === 'bn'
-                      ? 'Push Notification (Firebase FCM / VAPID সেটিংস)'
-                      : 'Push Notification (Firebase FCM / VAPID Config)'}
+                      ? 'Push Notification (Web Push / VAPID সেটিংস)'
+                      : 'Push Notification (Web Push / VAPID Config)'}
                   </p>
-                  {form.pushConfig?.vapidKey && (
-                    <span className="text-[10px] font-mono text-emerald-700 dark:text-emerald-400">
-                      FCM VAPID Ready
-                    </span>
-                  )}
+                  <span className="text-[10px] font-mono text-emerald-700 dark:text-emerald-400">
+                    Local Mock Mode
+                  </span>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <div>
-                    <label className="block mb-1 text-[11px] font-medium">Firebase apiKey</label>
+                    <label className="block mb-1 text-[11px] font-medium">Push API Key (optional)</label>
                     <input
                       value={form.pushConfig?.apiKey || ''}
                       onChange={(e) =>
@@ -2992,12 +2692,12 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                           pushConfig: { ...(prev.pushConfig || {}), apiKey: e.target.value },
                         }))
                       }
-                      placeholder="AIzaSy..."
+                      placeholder="Optional"
                       className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono text-[11px]"
                     />
                   </div>
                   <div>
-                    <label className="block mb-1 text-[11px] font-medium">Firebase projectId</label>
+                    <label className="block mb-1 text-[11px] font-medium">Project ID (optional)</label>
                     <input
                       value={form.pushConfig?.projectId || ''}
                       onChange={(e) =>
@@ -3006,13 +2706,13 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                           pushConfig: { ...(prev.pushConfig || {}), projectId: e.target.value },
                         }))
                       }
-                      placeholder="my-school-project"
+                      placeholder="Optional"
                       className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono text-[11px]"
                     />
                   </div>
                   <div className="sm:col-span-2">
                     <label className="block mb-1 text-[11px] font-medium">
-                      FCM Web Push Certificate Key (vapidKey)
+                      Web Push Certificate Key (vapidKey)
                     </label>
                     <input
                       value={form.pushConfig?.vapidKey || ''}
@@ -3022,7 +2722,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                           pushConfig: { ...(prev.pushConfig || {}), vapidKey: e.target.value },
                         }))
                       }
-                      placeholder="BEl62i..."
+                      placeholder="Optional"
                       className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono text-[11px]"
                     />
                   </div>
@@ -3298,14 +2998,14 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                 <KeyRound className="w-4 h-4 text-emerald-800 dark:text-emerald-400" />
                 <span>
                   {lang === 'bn'
-                    ? 'Cloudinary ও FCM Push ইন্টিগ্রেশন কনফিগারেশন (শুধুমাত্র Super Admin)'
-                    : 'Cloudinary & FCM Push Integration Configuration (Super Admin Only)'}
+                    ? 'মিডিয়া (Cloudinary) ও পুশ নোটিফিকেশন সেটিংস'
+                    : 'Media (Cloudinary) & Push Notification Settings'}
                 </span>
               </h2>
               <p className="text-slate-500 dark:text-slate-400">
                 {lang === 'bn'
-                  ? 'স্ট্যাটিক Cloudflare Pages হোস্টিংয়ের জন্য সরাসরি ব্রাউজার-ভিত্তিক Cloudinary (Unsigned Preset) ও Firebase Cloud Messaging (FCM) সেটিংস Firestore-এ সংরক্ষিত হয়।'
-                  : 'For static Cloudflare Pages hosting, client-side Cloudinary (Unsigned Preset) and Firebase Cloud Messaging (FCM) configuration is stored securely in Firestore.'}
+                  ? 'বাহ্যিক কী ছাড়াই লোকাল প্রিভিউ মোডে ছবি/PDF এবং ইন-অ্যাপ পুশ অ্যালার্ট স্বয়ংক্রিয়ভাবে কাজ করে। চাইলে আপনার নিজস্ব Cloudinary Unsigned Preset দিতে পারেন।'
+                  : 'Images/PDFs and in-app push alerts work automatically in local preview mode with zero external keys. Optionally add your own Cloudinary Unsigned Preset below.'}
               </p>
             </div>
           </div>
@@ -3314,40 +3014,23 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="font-bold text-slate-900 dark:text-slate-100">
                 {lang === 'bn'
-                  ? 'স্ট্যাটিক বিল্ড ও ক্লাউড ইন্টিগ্রেশন স্ট্যাটাস'
-                  : 'Static Build & Cloud Integration Checklist'}
+                  ? 'বর্তমান সিস্টেম মোড ও স্ট্যাটাস'
+                  : 'System Mode & Integration Checklist'}
               </div>
-              <span
-                className={`px-2 py-0.5 rounded font-mono text-[11px] font-semibold ${
-                  isFirebaseConfigured
-                    ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
-                    : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
-                }`}
-              >
-                Firebase: {isFirebaseConfigured ? 'Connected' : 'Setup Required'}
+              <span className="px-2 py-0.5 rounded font-mono text-[11px] font-semibold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
+                Local In-Memory Store: Active
               </span>
             </div>
-            <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
-              {lang === 'bn'
-                ? 'বিল্ড এনভায়রনমেন্ট ও Firestore সেটিংস থেকে প্রাপ্ত বর্তমান কনফিগারেশন স্ট্যাটাস:'
-                : 'Live integration readiness resolved from build environment variables and Firestore settings:'}
-            </p>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 font-mono text-[11px]">
               {[
-                ['Firebase Configured', isFirebaseConfigured],
-                ['Firebase Source (Env / Override)', activeFirebaseSource !== 'setup_required'],
+                ['In-Memory Database', true],
+                ['Local Auth Accounts', true],
                 [
                   'Cloudinary Unsigned Preset',
                   Boolean(integForm.cloudinaryCloudName.trim() && integForm.cloudinaryUploadPreset.trim()),
                 ],
-                ['Cloudinary Signed API Route', serverCapabilities.cloudinarySignedReady],
-                [
-                  'FCM Push Config Ready',
-                  Boolean(
-                    form.pushConfig?.apiKey && form.pushConfig?.projectId && form.pushConfig?.vapidKey
-                  ) || Boolean(serverCapabilities.pushReady),
-                ],
-                ['Super Admin Env Set', Boolean(serverCapabilities.superAdminConfigured)],
+                ['Local Image/PDF Preview Fallback', true],
+                ['In-App Push Simulation', Boolean(form.pushEnabled)],
               ].map(([name, ok]) => (
                 <div
                   key={String(name)}
@@ -3359,7 +3042,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                       ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'
                     }`}
                   >
-                    {ok ? 'Set' : 'Unset'}
+                    {ok ? 'Ready' : 'Optional'}
                   </span>
                 </div>
               ))}
@@ -3453,22 +3136,20 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             </div>
           </div>
 
-          {/* FCM Push Quick Status Card */}
+          {/* Simulated Push Quick Status Card */}
           <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
             <div className="space-y-1">
               <div className="flex items-center gap-2 font-bold text-slate-900 dark:text-slate-100">
                 <Bell className="w-4 h-4 text-violet-700 dark:text-violet-400" />
                 <span>
                   {lang === 'bn'
-                    ? 'Firebase Cloud Messaging (FCM) Push অবস্থা'
-                    : 'Firebase Cloud Messaging (FCM) Push Status'}
+                    ? 'ইন-অ্যাপ পুশ নোটিফিকেশন (সিমুলেশন মোড)'
+                    : 'In-App Push Notifications (Mock Mode)'}
                 </span>
               </div>
               <p className="text-[11px] text-slate-500">
-                Push Enabled: <strong>{form.pushEnabled ? 'ON' : 'OFF'}</strong> · VAPID Key:{' '}
-                <strong className="font-mono">
-                  {form.pushConfig?.vapidKey ? `${form.pushConfig.vapidKey.slice(0, 10)}••` : 'Unset'}
-                </strong>
+                Push Enabled: <strong>{form.pushEnabled ? 'ON' : 'OFF'}</strong> · Mode:{' '}
+                <strong className="font-mono">Local Preview</strong>
               </p>
             </div>
             <button
@@ -3476,7 +3157,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
               onClick={() => setSubTab('general')}
               className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
             >
-              {lang === 'bn' ? 'স্কুল প্রোফাইলে FCM সম্পাদনা →' : 'Edit FCM Config in School Profile →'}
+              {lang === 'bn' ? 'স্কুল প্রোফাইলে নোটিফিকেশন সম্পাদনা →' : 'Edit Push Settings →'}
             </button>
           </div>
 
@@ -3495,415 +3176,81 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         </form>
       )}
 
-      {subTab === 'firebase' && canManageSystem && (
+      {subTab === 'demoMode' && canManageSystem && (
         <div className="space-y-6">
-          <form
-            onSubmit={handleSaveFirebase}
-            className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-6 text-xs"
-          >
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-4">
+          <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-5 text-xs">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-4">
               <div className="space-y-1">
                 <h2 className="text-sm font-bold text-slate-950 dark:text-white flex items-center gap-2">
                   <Database className="w-4 h-4 text-emerald-800 dark:text-emerald-400" />
                   <span>
                     {lang === 'bn'
-                      ? 'Firebase প্রজেক্ট ও ডেটাবেস পরিবর্তন (Super Admin)'
-                      : 'Firebase Project & Database Configuration (Super Admin)'}
+                      ? 'লোকাল ইন-মেমোরি ডেমো মোড'
+                      : 'Local In-Memory Demo Mode'}
                   </span>
                 </h2>
                 <p className="text-slate-500 dark:text-slate-400">
                   {lang === 'bn'
-                    ? 'পরিবর্তন ব্রাউজার ওভাররাইড (localStorage) অথবা বিল্ড-টাইম Environment Variables-এ থাকে — GitHub রিপোজিটরিতে কখনোই লেখা হয় না। সংরক্ষণের আগে Super Admin পাসওয়ার্ড যাচাই বাধ্যতামূলক।'
-                    : 'Runtime overrides stay locally in the browser or build Environment Variables — never written to GitHub. Super Admin password re-verification is required before applying changes.'}
+                    ? 'এই অ্যাপটি সম্পূর্ণ লোকাল মেমোরিতে চলে। কোনো বাহ্যিক ডেটাবেস সংযোগ নেই এবং পেজ রিফ্রেশ করলে সকল পরিবর্তন প্রাথমিক ডেমো ডেটায় ফিরে যাবে।'
+                    : 'This app runs purely in browser memory with mock data. No external database is connected, and refreshing the page resets all changes to initial demo data.'}
                 </p>
               </div>
-              <span className="font-mono text-[11px] text-emerald-800 dark:text-emerald-400 shrink-0">
-                Mode:{' '}
-                {activeFirebaseSource === 'ui_override'
-                  ? 'Browser Override'
-                  : activeFirebaseSource === 'env' && isFirebaseConfigured
-                    ? 'Environment Config'
-                    : 'Setup Required'}
-              </span>
-            </div>
-
-            {/* Security & Env Readiness Card */}
-            <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                  <Lock className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
-                  <span>
-                    {lang === 'bn'
-                      ? 'GitHub সুরক্ষা ও Environment Config অবস্থা'
-                      : 'GitHub Secret-Free Guard & Environment Config Status'}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void handleCopyCloudflareFirebaseJson()}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 font-medium text-[11px]"
-                >
-                  {cfJsonCopied ? (
-                    <Check className="w-3 h-3 text-emerald-600" />
-                  ) : (
-                    <Copy className="w-3 h-3" />
-                  )}
-                  <span>
-                    {cfJsonCopied
-                      ? lang === 'bn'
-                        ? 'JSON কপি হয়েছে'
-                        : 'Copied JSON'
-                      : lang === 'bn'
-                        ? 'Firebase Config JSON কপি করুন'
-                        : 'Copy Firebase Config JSON'}
-                  </span>
-                </button>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-[11px]">
-                <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                  <div className="text-slate-500">GitHub Exposure</div>
-                  <div className="font-semibold text-emerald-700 dark:text-emerald-400">
-                    {lang === 'bn' ? 'সুরক্ষিত (GitHub-এ লেখা হয় না)' : 'Zero GitHub Writes'}
-                  </div>
-                </div>
-                <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                  <div className="text-slate-500">Active Project ID</div>
-                  <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
-                    {isFirebaseConfigured && activeFirebaseConfig.projectId
-                      ? activeFirebaseConfig.projectId
-                      : lang === 'bn'
-                        ? 'সেট করা নেই'
-                        : 'Not Set'}
-                  </div>
-                </div>
-                <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                  <div className="text-slate-500">Config Source</div>
-                  <div className="font-semibold text-slate-900 dark:text-slate-100">
-                    {activeFirebaseSource === 'ui_override'
-                      ? 'Browser Override'
-                      : activeFirebaseSource === 'env'
-                        ? 'Environment Config'
-                        : 'Not Set'}
-                  </div>
-                </div>
-                <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                  <div className="text-slate-500">Active Key / Re-Auth</div>
-                  <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
-                    {activeFirebaseConfig.apiKey
-                      ? `${activeFirebaseConfig.apiKey.slice(0, 6)}••••`
-                      : '••••'}{' '}
-                    {lang === 'bn' ? '· পাসওয়ার্ড সুরক্ষিত' : '· Password Protected'}
-                  </div>
-                </div>
-              </div>
-
-              <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
-                {lang === 'bn'
-                  ? 'অগ্রাধিকার ক্রম: ১) Browser Override (localStorage) → ২) Environment Config → ৩) Setup Required। কোনো পরিবর্তন ভুল হলে নিচের Rollback তালিকা থেকে আগের অবস্থায় ফিরতে পারবেন।'
-                  : 'Precedence: 1) Browser Override (localStorage) → 2) Environment Config → 3) Setup Required. If a wrong config is ever saved, restore from Rollback History below.'}
-              </p>
-            </div>
-
-            {/* Paste Firebase Console Snippet */}
-            <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-2.5">
-              <label className="block font-medium text-slate-700 dark:text-slate-300">
-                {lang === 'bn'
-                  ? 'দ্রুত সেটআপ: Firebase Console থেকে পাওয়া Config কোড বা JSON পেস্ট করুন'
-                  : 'Quick Import: Paste Firebase Web Config JSON / JS Snippet'}
-              </label>
-              <textarea
-                rows={3}
-                value={fbSnippet}
-                onChange={(e) => setFbSnippet(e.target.value)}
-                placeholder={'{\n  "apiKey": "...",\n  "authDomain": "...",\n  "projectId": "...",\n  "appId": "..."\n}'}
-                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-[11px]"
-              />
               <button
                 type="button"
-                onClick={handleParseSnippet}
-                className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 font-medium hover:bg-white dark:hover:bg-slate-800"
+                onClick={() => {
+                  resetAllLocalData();
+                  setDemoResetDone(true);
+                  window.setTimeout(() => setDemoResetDone(false), 3000);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-900 hover:bg-emerald-800 text-white font-medium shrink-0"
               >
-                {lang === 'bn' ? 'ফিল্ডগুলোতে বসান' : 'Parse Into Fields'}
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>
+                  {demoResetDone
+                    ? lang === 'bn'
+                      ? 'ডেমো ডেটা রিসেট হয়েছে'
+                      : 'Demo Data Reset'
+                    : lang === 'bn'
+                      ? 'ডেমো ডেটা রিসেট করুন'
+                      : 'Reset Demo Data'}
+                </span>
               </button>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label className="block mb-1 font-medium font-mono">projectId</label>
-                <input
-                  required
-                  value={fbForm.projectId}
-                  onChange={(e) => setFbForm({ ...fbForm, projectId: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                />
-              </div>
-              <div>
-                <label className="block mb-1 font-medium font-mono">firestoreDatabaseId</label>
-                <input
-                  value={fbForm.firestoreDatabaseId}
-                  onChange={(e) => setFbForm({ ...fbForm, firestoreDatabaseId: e.target.value })}
-                  placeholder="(default)"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                />
-              </div>
-              <div>
-                <label className="block mb-1 font-medium font-mono">apiKey</label>
-                <input
-                  required
-                  value={fbForm.apiKey}
-                  onChange={(e) => setFbForm({ ...fbForm, apiKey: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                />
-              </div>
-              <div>
-                <label className="block mb-1 font-medium font-mono">authDomain</label>
-                <input
-                  required
-                  value={fbForm.authDomain}
-                  onChange={(e) => setFbForm({ ...fbForm, authDomain: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                />
-              </div>
-              <div>
-                <label className="block mb-1 font-medium font-mono">appId</label>
-                <input
-                  required
-                  value={fbForm.appId}
-                  onChange={(e) => setFbForm({ ...fbForm, appId: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                />
-              </div>
-              <div>
-                <label className="block mb-1 font-medium font-mono">storageBucket</label>
-                <input
-                  value={fbForm.storageBucket || ''}
-                  onChange={(e) => setFbForm({ ...fbForm, storageBucket: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                />
-              </div>
-              <div>
-                <label className="block mb-1 font-medium font-mono">messagingSenderId</label>
-                <input
-                  value={fbForm.messagingSenderId || ''}
-                  onChange={(e) => setFbForm({ ...fbForm, messagingSenderId: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                />
-              </div>
-              <div>
-                <label className="block mb-1 font-medium font-mono">measurementId</label>
-                <input
-                  value={fbForm.measurementId || ''}
-                  onChange={(e) => setFbForm({ ...fbForm, measurementId: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                />
-              </div>
-            </div>
-
-            {fbTestResult && (
-              <div
-                className={`p-3 rounded-lg border flex items-center gap-2 ${
-                  fbTestResult.ok
-                    ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
-                    : 'bg-rose-50 dark:bg-rose-950/50 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
-                }`}
-              >
-                {fbTestResult.ok ? (
-                  <CheckCircle2 className="w-4 h-4 shrink-0" />
-                ) : (
-                  <AlertCircle className="w-4 h-4 shrink-0" />
-                )}
-                <span>{fbTestResult.message}</span>
-              </div>
-            )}
-
-            <div className="flex flex-wrap items-center gap-3">
-              <button
-                type="button"
-                disabled={fbTesting}
-                onClick={handleTestFirebase}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 font-medium hover:bg-slate-50 dark:hover:bg-slate-800"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${fbTesting ? 'animate-spin' : ''}`} />
-                {lang === 'bn' ? 'সংযোগ পরীক্ষা করুন' : 'Test Connection'}
-              </button>
-
-              <button
-                type="submit"
-                disabled={saving}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-900 text-white font-medium hover:bg-emerald-800 disabled:opacity-50"
-              >
-                <Shield className="w-4 h-4" />
-                {saving
-                  ? '...'
-                  : lang === 'bn'
-                    ? 'পাসওয়ার্ড যাচাই করে Firebase পরিবর্তন করুন'
-                    : 'Verify Password & Switch Firebase'}
-              </button>
-
-              {isCustomFirebaseConfig && activeFirebaseSource === 'ui_override' && (
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={handleResetFirebase}
-                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-rose-300 text-rose-700 dark:text-rose-400 font-medium hover:bg-rose-50 dark:hover:bg-rose-950/40"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  {lang === 'bn' ? 'ডিফল্ট Firebase ফিরিয়ে আনুন' : 'Reset to Default / Env Firebase'}
-                </button>
-              )}
-            </div>
-          </form>
-
-          {/* Rollback Snapshots Section */}
-          <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
-              <div>
-                <h3 className="text-sm font-bold text-slate-950 dark:text-white flex items-center gap-2">
-                  <RotateCcw className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
-                  <span>
-                    {lang === 'bn'
-                      ? 'আগের Firebase কনফিগারেশন ব্যাকআপ ও Rollback'
-                      : 'Previous Firebase Configurations (One-Click Rollback)'}
-                  </span>
-                </h3>
-                <p className="text-slate-500 dark:text-slate-400 mt-0.5">
-                  {lang === 'bn'
-                    ? 'ভুল কনফিগারেশন সংরক্ষিত হলে এখান থেকে আগের যেকোনো কনফিগারেশনে ফিরে যেতে পারবেন (পাসওয়ার্ড যাচাইসহ)।'
-                    : 'Restore any previously active encrypted snapshot if a new configuration fails (Super Admin password required).'}
-                </p>
-              </div>
-              <span className="font-mono text-[11px] text-slate-500">
-                {fbHistory.length} {lang === 'bn' ? 'টি ব্যাকআপ' : 'snapshots'}
-              </span>
-            </div>
-
-            {fbHistory.length === 0 ? (
-              <div className="p-4 rounded-lg bg-slate-50 dark:bg-slate-950/50 text-slate-500 text-center">
+            <div className="space-y-2.5">
+              <h3 className="font-bold text-slate-900 dark:text-slate-100">
                 {lang === 'bn'
-                  ? 'এখনো কোনো পূর্ববর্তী কনফিগারেশন ব্যাকআপ তৈরি হয়নি। প্রথম পরিবর্তনের সময় স্বয়ংক্রিয়ভাবে ব্যাকআপ সংরক্ষিত হবে।'
-                  : 'No previous snapshots recorded yet. A backup is saved automatically before every Firebase change.'}
-              </div>
-            ) : (
-              <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-                {fbHistory.map((snap, idx) => (
-                  <div
-                    key={snap.id}
-                    className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-slate-900"
-                  >
-                    <div className="space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono font-bold text-slate-900 dark:text-white">
-                          {snap.config.projectId}
-                        </span>
-                        <span className="font-mono text-[11px] text-slate-500">
-                          DB: {snap.config.firestoreDatabaseId || '(default)'}
-                        </span>
-                        <span className="font-mono text-[11px] text-slate-400">
-                          Key: {snap.config.apiKey ? `${snap.config.apiKey.slice(0, 6)}...` : '—'}
-                        </span>
-                        {idx === 0 && (
-                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
-                            {lang === 'bn' ? 'সর্বশেষ' : 'Latest'}
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-[11px] text-slate-500">
-                        {snap.actorEmail || 'Super Admin'} ·{' '}
-                        {snap.createdAt ? new Date(snap.createdAt).toLocaleString() : ''}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={saving}
-                      onClick={() => handleRollbackFirebase(snap)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 font-medium shrink-0"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      <span>{lang === 'bn' ? 'Rollback করুন' : 'Rollback'}</span>
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Firestore Persistent Configuration Audit Log */}
-          {(() => {
-            const firebaseAuditLogs = auditLogs.filter((l) => l.module === 'firebase_config');
-            return (
-              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden text-xs">
-                <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-                  <div>
-                    <h3 className="text-sm font-bold text-slate-950 dark:text-white flex items-center gap-2">
-                      <Activity className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
-                      <span>
-                        {lang === 'bn'
-                          ? 'Firebase কনফিগারেশন পরিবর্তনের অডিট লগ'
-                          : 'Firebase Configuration Audit Log'}
-                      </span>
-                    </h3>
-                    <p className="text-slate-500 dark:text-slate-400 mt-0.5">
-                      {lang === 'bn'
-                        ? 'Firebase প্রজেক্ট পরিবর্তন ও Rollback ইতিহাস Firestore-এ সংরক্ষিত রয়েছে।'
-                        : 'Firestore audit trail of Firebase project switches and rollbacks.'}
-                    </p>
-                  </div>
-                  <span className="font-mono text-[11px] text-slate-500">
-                    {firebaseAuditLogs.length} {lang === 'bn' ? 'টি রেকর্ড' : 'entries'}
-                  </span>
-                </div>
-                <div className="overflow-x-auto">
-                  <table className="w-full min-w-[640px] text-left">
-                    <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
-                      <tr>
-                        <th className="py-2.5 px-4 font-medium">Time</th>
-                        <th className="py-2.5 px-4 font-medium">Action</th>
-                        <th className="py-2.5 px-4 font-medium">Summary</th>
-                        <th className="py-2.5 px-4 font-medium">Actor</th>
+                  ? 'প্রি-সিডেড ডেমো লগইন অ্যাকাউন্ট (পাসওয়ার্ড: 123456)'
+                  : 'Pre-seeded Demo Login Accounts (Password: 123456)'}
+              </h3>
+              <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl">
+                <table className="w-full min-w-[520px] text-left">
+                  <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                    <tr>
+                      <th className="py-2.5 px-4 font-medium">{lang === 'bn' ? 'রোল' : 'Role'}</th>
+                      <th className="py-2.5 px-4 font-medium">{lang === 'bn' ? 'ইউজারনেম' : 'Username'}</th>
+                      <th className="py-2.5 px-4 font-medium">{lang === 'bn' ? 'পাসওয়ার্ড' : 'Password'}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {DEMO_LOGIN_ACCOUNTS.map((acc) => (
+                      <tr key={acc.username}>
+                        <td className="py-2.5 px-4 font-medium text-slate-900 dark:text-slate-100">
+                          {lang === 'bn' ? acc.labelBn : acc.labelEn}
+                        </td>
+                        <td className="py-2.5 px-4 font-mono text-emerald-800 dark:text-emerald-400">
+                          {acc.username}
+                        </td>
+                        <td className="py-2.5 px-4 font-mono text-slate-600 dark:text-slate-400">
+                          {acc.password}
+                        </td>
                       </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {firebaseAuditLogs.map((entry) => {
-                        const isAlert =
-                          entry.action.includes('FAILED') || entry.action.includes('REJECTED');
-                        const tsMs = getQueueTimestampMs(entry.createdAt);
-                        return (
-                          <tr key={entry.id}>
-                            <td className="py-2.5 px-4 font-mono text-[11px] text-slate-500 whitespace-nowrap">
-                              {tsMs ? new Date(tsMs).toLocaleString() : '—'}
-                            </td>
-                            <td
-                              className={`py-2.5 px-4 font-mono font-semibold whitespace-nowrap ${
-                                isAlert
-                                  ? 'text-rose-700 dark:text-rose-400'
-                                  : 'text-emerald-800 dark:text-emerald-400'
-                              }`}
-                            >
-                              {entry.action}
-                            </td>
-                            <td className="py-2.5 px-4">{entry.summary}</td>
-                            <td className="py-2.5 px-4 font-mono text-[11px] text-slate-500">
-                              {entry.actorEmail || entry.actorUid || 'System'}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                      {firebaseAuditLogs.length === 0 && (
-                        <tr>
-                          <td colSpan={4} className="py-8 text-center text-slate-500">
-                            {lang === 'bn'
-                              ? 'এখনো কোনো কনফিগারেশন পরিবর্তনের অডিট লগ নেই।'
-                              : 'No configuration audit logs recorded yet.'}
-                          </td>
-                        </tr>
-                      )}
-                    </tbody>
-                  </table>
-                </div>
+                    ))}
+                  </tbody>
+                </table>
               </div>
-            );
-          })()}
+            </div>
+          </div>
         </div>
       )}
 
@@ -4274,7 +3621,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
               `${stu.studentCode} ${stu.nameBn || stu.nameEn}`,
             ])
           );
-          const res = await linkGuardianMessengerInFirestore({
+          const res = await linkGuardianMessenger({
             psid: cleanPsid,
             guardianName: linkGuardianName.trim() || existing?.guardianName || stu.guardianName || '',
             studentIds: nextIds,
@@ -4286,8 +3633,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             ok: Boolean(res.ok),
             text: res.ok
               ? lang === 'bn'
-                ? `${stu.nameBn || stu.nameEn}-এর সাথে PSID (${cleanPsid}) Firestore-এ যুক্ত হয়েছে।`
-                : `Linked PSID ${cleanPsid} to ${stu.nameEn || stu.nameBn} in Firestore.`
+                ? `${stu.nameBn || stu.nameEn}-এর সাথে PSID (${cleanPsid}) সংযুক্ত হয়েছে।`
+                : `Linked PSID ${cleanPsid} to ${stu.nameEn || stu.nameBn}.`
               : res.error || 'Failed to save mapping.',
           });
           if (res.ok) {
@@ -4299,7 +3646,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         const handleToggleMappingStatus = async (m: GuardianMessengerRecord) => {
           const nextStatus: 'active' | 'disconnected' =
             m.status === 'active' ? 'disconnected' : 'active';
-          await linkGuardianMessengerInFirestore({
+          await linkGuardianMessenger({
             psid: m.psid,
             guardianName: m.guardianName || '',
             studentIds: m.studentIds || [],
@@ -4330,7 +3677,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
 
         return (
           <div className="space-y-6 text-xs">
-            {/* Section 1: Facebook Messenger Links, Policy & Firestore Records */}
+            {/* Section 1: Facebook Messenger Links, Policy & Local Store Records */}
             <div className="p-5 sm:p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-5">
               <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-4">
                 <div className="space-y-1">
@@ -4338,14 +3685,14 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                     <MessageSquare className="w-4 h-4 text-blue-600 dark:text-blue-400" />
                     <span>
                       {lang === 'bn'
-                        ? 'Facebook Messenger ও অভিভাবক সংযোগ (Firestore)'
-                        : 'Facebook Messenger & Guardian Links (Firestore)'}
+                        ? 'Facebook Messenger ও অভিভাবক সংযোগ'
+                        : 'Facebook Messenger & Guardian Links'}
                     </span>
                   </h2>
                   <p className="text-slate-500 dark:text-slate-400">
                     {lang === 'bn'
-                      ? 'Firestore-ভিত্তিক m.me সংযোগ লিংক, ২৪ ঘণ্টার মেসেজিং নীতি, মডিউল সুইচ ও অভিভাবক PSID ম্যাপিং।'
-                      : 'Firestore-backed m.me connection link, 24-hour messaging policy, module toggles, and guardian PSID mapping.'}
+                      ? 'লোকাল স্টোর-ভিত্তিক m.me সংযোগ লিংক, ২৪ ঘণ্টার মেসেজিং নীতি, মডিউল সুইচ ও অভিভাবক PSID ম্যাপিং।'
+                      : 'In-memory m.me connection link, 24-hour messaging policy, module toggles, and guardian PSID mapping.'}
                   </p>
                 </div>
               </div>
@@ -4387,7 +3734,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
 
                 <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 space-y-1.5">
                   <span className="text-[11px] text-slate-500 font-medium block">
-                    {lang === 'bn' ? 'মেসেজ হিস্ট্রি (Firestore)' : 'Message Logs (Firestore)'}
+                    {lang === 'bn' ? 'মেসেজ হিস্ট্রি' : 'Message Logs'}
                   </span>
                   <p className="text-lg font-bold text-slate-950 dark:text-white tabular-nums">
                     {allLogs.length}
@@ -4808,7 +4155,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
                     {lang === 'bn'
                       ? 'প্রেরিত ও আগত সকল Facebook Messenger বার্তা, শিক্ষার্থী/অভিভাবক তথ্য ও মডিউল বিবরণ।'
-                      : 'All outbound and inbound Messenger dispatches recorded in Firestore with student/guardian details.'}
+                      : 'All outbound and inbound Messenger dispatches recorded locally with student/guardian details.'}
                   </p>
                 </div>
 
@@ -5061,7 +4408,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             </div>
           )}
 
-          {/* Portal User ID & Direct Firebase User Provisioning */}
+          {/* Portal User ID & Direct Local User Provisioning */}
           {(() => {
             const teacherProfiles = teachers.filter((tch) =>
               ['teacher', 'head_teacher', 'school_admin', 'super_admin'].includes(
@@ -5072,7 +4419,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
               ['staff', 'accountant', 'receptionist', 'scanner'].includes(tch.roleType || '')
             );
 
-            // Merge live Firestore usersList with server-synced Auth users
+            // Merge live usersList with local store synced users
             const mergedUserMap = new Map<string, UserAccount>();
             syncedUsers.forEach((su) => {
               if (su.uid) mergedUserMap.set(su.uid, su);
@@ -5178,13 +4525,13 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                       <UserPlus className="w-4 h-4 text-emerald-800 dark:text-emerald-400 shrink-0" />
                       <span>
                         {lang === 'bn'
-                          ? 'সরাসরি নতুন Firebase User যোগ করুন (User ID / Email ও Password)'
-                          : 'Add New Firebase User Directly (User ID / Email & Password)'}
+                          ? 'সরাসরি নতুন লোকাল ব্যবহারকারী যোগ করুন (Username / Email ও Password)'
+                          : 'Add New Local User Directly (Username / Email & Password)'}
                       </span>
                     </div>
 
                     <div className="p-4 bg-slate-50/70 dark:bg-slate-950/40">
-                      <form onSubmit={handleCreateFirebaseUser} className="space-y-3">
+                      <form onSubmit={handleCreateLocalUser} className="space-y-3">
                         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
                           <div>
                             <label className="block mb-1 font-medium text-slate-600 dark:text-slate-400">
@@ -5199,7 +4546,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                             />
                             {fbNewIdentifier.trim() && !fbNewIdentifier.includes('@') && (
                               <p className="mt-1 text-[10px] font-mono text-emerald-700 dark:text-emerald-400">
-                                Firebase Login: {normalizePortalIdentifierToEmail(fbNewIdentifier).email}
+                                Local Login: {normalizeLocalUsername(fbNewIdentifier)}
                               </p>
                             )}
                           </div>
@@ -5330,8 +4677,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                           ) : (
                             <span className="text-[11px] text-slate-500">
                               {lang === 'bn'
-                                ? 'এখান থেকে যোগকৃত User ID/Email ও পাসওয়ার্ড দিয়ে সরাসরি Firebase User হিসেবে লগইন করা যাবে এবং স্বয়ংক্রিয়ভাবে তালিকায় দেখাবে।'
-                                : 'Users created here are provisioned in Firebase Auth and immediately appear in the directory below.'}
+                                ? 'এখান থেকে যোগকৃত User ID/Email ও পাসওয়ার্ড দিয়ে এই সেশনে লগইন করা যাবে এবং স্বয়ংক্রিয়ভাবে তালিকায় দেখাবে।'
+                                : 'Users created here are added in session memory and immediately appear in the directory below.'}
                             </span>
                           )}
 
@@ -5345,8 +4692,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                               {fbCreatingUser
                                 ? '...'
                                 : lang === 'bn'
-                                  ? 'Firebase User যোগ করুন'
-                                  : 'Create Firebase User'}
+                                  ? 'ব্যবহারকারী যোগ করুন'
+                                  : 'Create User'}
                             </span>
                           </button>
                         </div>
@@ -5355,7 +4702,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                   </div>
                 )}
 
-                {/* Firebase Users Directory, Role Assignment & Profile Connection */}
+                {/* Local Users Directory, Role Assignment & Profile Connection */}
                 <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden text-xs">
                   <div className="p-4 border-b border-slate-200 dark:border-slate-800 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-3">
@@ -5364,13 +4711,13 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                         <div>
                           <h3 className="text-sm font-bold text-slate-950 dark:text-white">
                             {lang === 'bn'
-                              ? `সকল Firebase ব্যবহারকারী ও প্রোফাইল সংযোগ (${allDirectoryUsers.length})`
-                              : `Firebase User Directory & Profile Connections (${allDirectoryUsers.length})`}
+                              ? `সকল ব্যবহারকারী ও প্রোফাইল সংযোগ (${allDirectoryUsers.length})`
+                              : `User Directory & Profile Connections (${allDirectoryUsers.length})`}
                           </h3>
                           <p className="text-[11px] text-slate-500 dark:text-slate-400">
                             {lang === 'bn'
-                              ? 'ভবিষ্যতে তৈরি হওয়া বা প্রথমবার লগইন করা প্রতিটি নতুন User স্বয়ংক্রিয়ভাবে এখানে যুক্ত হবে। রোল পরিবর্তন, অ্যাকাউন্ট সক্রিয়/নিষ্ক্রিয় এবং শিক্ষক/কর্মচারী/শিক্ষার্থী প্রোফাইলের সাথে সংযুক্ত বা বিচ্ছিন্ন করুন।'
-                              : 'Existing and future Firebase users appear automatically. Manage roles, Active/Disabled status, and Connect/Disconnect Teacher, Staff, or Student profiles.'}
+                              ? 'রোল পরিবর্তন, অ্যাকাউন্ট সক্রিয়/নিষ্ক্রিয় এবং শিক্ষক/কর্মচারী/শিক্ষার্থী প্রোফাইলের সাথে সংযুক্ত বা বিচ্ছিন্ন করুন।'
+                              : 'Manage roles, Active/Disabled status, and Connect/Disconnect Teacher, Staff, or Student profiles.'}
                           </p>
                         </div>
                       </div>
@@ -5457,7 +4804,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                               className="w-full px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
                             >
                               <option value="">
-                                {lang === 'bn' ? '-- Firebase User বাছুন --' : '-- Choose User --'}
+                                {lang === 'bn' ? '-- ব্যবহারকারী বাছুন --' : '-- Choose User --'}
                               </option>
                               {allDirectoryUsers
                                 .filter((u) => !isTargetPrimarySuperAdmin(u) && (isPrimarySuperAdminUser || u.role !== 'super_admin'))

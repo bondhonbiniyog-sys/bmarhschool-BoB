@@ -28,15 +28,14 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
-import { db, isFirebaseConfigured } from '../lib/firebase';
+import { doc, getDoc, localDb as db, setDoc } from '../lib/localStore';
 import {
-  markMessengerReadInFirestore,
-  sendCentralMessageInFirestore,
-  toggleBlockUserInFirestore,
-  updateMuteSettingInFirestore,
-  updateNotificationPrefsInFirestore,
-} from '../lib/firestoreMessenger';
+  markMessengerRead,
+  sendCentralMessage,
+  toggleBlockUser,
+  updateMuteSetting,
+  updateNotificationPrefs,
+} from '../lib/localMessenger';
 import {
   canInitiatePersonalChat,
   canSendClassBroadcast,
@@ -683,25 +682,25 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
       markAll?: boolean;
       dismissPopupOnly?: boolean;
     }) => {
-      if (isOffline || !isFirebaseConfigured || !db) return;
+      if (isOffline) return;
       try {
         if (payload.markAll) {
           const unreadNotifIds = notifications.filter((n) => !n.read).map((n) => n.id);
           for (let i = 0; i < unreadNotifIds.length; i += 40) {
-            await markMessengerReadInFirestore({
+            await markMessengerRead({
               actor: user,
               notificationIds: unreadNotifIds.slice(i, i + 40),
             });
           }
           const unreadConvs = conversations.filter((c) => Number(c.unreadByUid?.[user.uid] || 0) > 0);
           for (const c of unreadConvs) {
-            await markMessengerReadInFirestore({
+            await markMessengerRead({
               actor: user,
               conversationId: c.id,
             });
           }
         } else {
-          await markMessengerReadInFirestore({
+          await markMessengerRead({
             actor: user,
             conversationId: payload.conversationId,
             notificationIds: payload.notificationIds,
@@ -746,7 +745,7 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
         });
         return;
       }
-      if (!isFirebaseConfigured || !db || isOffline) {
+      if (isOffline) {
         setStatusNotice({
           ok: false,
           text: lang === 'bn' ? 'অফলাইন বা নেটওয়ার্ক ত্রুটি।' : 'Network/offline error.',
@@ -1149,7 +1148,7 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
 
     setSending(true);
     try {
-      const resJson = await sendCentralMessageInFirestore({
+      const resJson = await sendCentralMessage({
         actor: user,
         settings,
         directory,
@@ -1204,7 +1203,7 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
     targetRole?: string
   ) => {
     try {
-      await toggleBlockUserInFirestore({
+      await toggleBlockUser({
         actor: user,
         targetUid,
         targetName: targetName || targetUid,
@@ -1252,7 +1251,7 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
         showPopups,
         updatedAt: new Date().toISOString(),
       };
-      await updateNotificationPrefsInFirestore({
+      await updateNotificationPrefs({
         actorUid: user.uid,
         current: currentDoc,
         patch: {
@@ -1282,7 +1281,7 @@ export const CentralMessenger: React.FC<CentralMessengerProps> = ({
         nextMuted && durationHours && durationHours > 0
           ? new Date(Date.now() + durationHours * 3600_000).toISOString()
           : undefined;
-      await updateMuteSettingInFirestore({
+      await updateMuteSetting({
         actorUid: user.uid,
         targetType,
         targetId,

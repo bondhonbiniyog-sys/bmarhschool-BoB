@@ -1,17 +1,30 @@
 # School Management System (Bilingual BN / EN)
 
-A single-school management web application built with React, Vite, TypeScript, Tailwind CSS, Firebase (Authentication + Firestore + FCM Cloud Messaging), Cloudinary media uploads, and static Cloudflare Pages hosting.
+A single-school management web application built with React, Vite, TypeScript, and Tailwind CSS. It runs purely in browser memory using pre-seeded demo data and local username/password authentication (changes reset on page refresh).
 
 ## Features
 
 - Public School Portal (hero banners, notices, teacher & staff directory, public digital library)
-- Role-based Workspace (Super Admin, School Admin, Head Teacher, Teacher, Accountant, Receptionist, Student, Parent, Scanner)
-- Pure Firebase Authentication login (Email/Password & Google Sign-In)
-- All school data stored directly in Firebase Firestore with role-based security rules
-- QR Code Attendance Scanner with offline IndexedDB queue and automatic Firestore sync on reconnect
+- Role-based Workspace (Super Admin, School Admin, Head Teacher, Teacher, Staff, Accountant, Receptionist, Student, Parent, Scanner)
+- Local username & password login (no external authentication service required; demo password: `123456`)
+- QR Code Attendance Scanner with offline queue support
 - Daily Subject Evaluation, Exams & Marksheets, Student Fees & Cashbook Ledger
-- In-app Central Messenger, Facebook Messenger link support, and Firebase Cloud Messaging (FCM) Web Push notifications
-- Direct Cloudinary upload for photos, banners, notices, and library assets
+- In-app Central Messenger and simulated push notification alerts
+- Optional Cloudinary unsigned image/PDF upload (defaults to local preview Data-URLs / Object-URLs)
+- JSON/ZIP Backup Export & Restore
+
+## Demo Accounts (Password: `123456`)
+
+- `superadmin` — Super Admin
+- `schooladmin` — School Admin
+- `headteacher` — Head Teacher
+- `teacher1` — Teacher
+- `staff1` — Staff
+- `accountant1` — Accountant
+- `receptionist1` — Receptionist
+- `student1` — Student
+- `parent1` — Guardian / Parent
+- `scanner1` — QR Scanner Device
 
 ## Hosting (Static Cloudflare Pages)
 
@@ -19,4 +32,3 @@ See [CLOUDFLARE_DEPLOY.md](./CLOUDFLARE_DEPLOY.md) for deployment instructions.
 
 - **Build command:** `npm run build`
 - **Build output directory:** `dist`
-- **Required Build Env Vars:** `FIREBASE_CONFIG_JSON` (or `VITE_FIREBASE_*`), `VITE_SUPER_ADMIN_EMAIL`, `VITE_CLOUDINARY_CLOUD_NAME`, `VITE_CLOUDINARY_UPLOAD_PRESET`, `VITE_FIREBASE_VAPID_KEY`

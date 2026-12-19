@@ -5,8 +5,7 @@ import {
   CheckSquare,
   ClipboardCheck,
 } from 'lucide-react';
-import { doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
-import { auth, db } from '../lib/firebase';
+import { doc, getDoc, localAuth as auth, localDb as db, serverTimestamp, writeBatch } from '../lib/localStore';
 import { enqueueOfflineOperation } from '../lib/offlineSync';
 import { pickValidPhone } from '../lib/phone';
 import {

@@ -846,7 +846,7 @@ export interface MessageDeliveryLog {
   messageTypeKey?: string;
   messageType?: string;
   category: string;
-  channel: 'in_app' | 'web_push' | 'fcm_v1' | 'fb_messenger' | 'in_app_push';
+  channel: 'in_app' | 'web_push' | 'web_push_mock' | 'fb_messenger' | 'in_app_push';
   recipientUid?: string;
   recipientName: string;
   studentId?: string;
@@ -964,7 +964,7 @@ export interface DeletePreviewSummary {
   ok: boolean;
   year: string;
   month: string;
-  firestoreConnected: boolean;
+  storeConnected: boolean;
   totalMatchedRecords: number;
   matchedMediaCount: number;
   modules: DeletePreviewModuleItem[];

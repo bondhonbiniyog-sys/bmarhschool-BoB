@@ -1,7 +1,6 @@
 import React, { useState } from 'react';
 import { Plus, Trash2, Pin } from 'lucide-react';
-import { deleteDoc, doc, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { deleteDoc, doc, handleStoreError, localDb as db, OperationType, serverTimestamp, updateDoc, writeBatch } from '../../lib/localStore';
 import { useT } from '../../i18n/translations';
 import {
   formatMessageTemplate,
@@ -117,7 +116,7 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
         active: true,
       });
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'home_banners');
+      handleStoreError(err, OperationType.WRITE, 'home_banners');
     } finally {
       setSaving(false);
     }
@@ -132,7 +131,7 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
       });
       await batch.commit();
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `home_banners/${banner.id}`);
+      handleStoreError(err, OperationType.UPDATE, `home_banners/${banner.id}`);
     }
   };
 
@@ -140,7 +139,7 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
     try {
       await deleteDoc(doc(db, 'home_banners', id));
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `home_banners/${id}`);
+      handleStoreError(err, OperationType.DELETE, `home_banners/${id}`);
     }
   };
 
@@ -250,7 +249,7 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
         cloudinaryPublicId: '',
       });
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'notices');
+      handleStoreError(err, OperationType.WRITE, 'notices');
     } finally {
       setSaving(false);
     }
@@ -260,7 +259,7 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
     try {
       await deleteDoc(doc(db, 'notices', id));
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `notices/${id}`);
+      handleStoreError(err, OperationType.DELETE, `notices/${id}`);
     }
   };
 

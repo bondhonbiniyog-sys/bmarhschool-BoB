@@ -1,6 +1,5 @@
-import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from './firebase';
-import { buildFirestoreSchoolSummaryPayload, computeSchoolSummary } from './schoolSummary';
+import { registerInitialStoreSeeder, resetAllLocalData, seedRawDoc } from './localStore';
+import { buildSchoolSummaryPayload, computeSchoolSummary, getTodayDateStr } from './schoolSummary';
 import type {
   HomeBanner,
   Notice,
@@ -246,259 +245,462 @@ export const DEFAULT_DEMO_STUDENTS_PUBLIC: StudentPublicProfile[] = [
   },
 ];
 
-export async function seedSampleSchoolData(actorUid: string): Promise<void> {
-  if (!db) {
-    throw new Error('Firebase Firestore is not configured yet.');
-  }
-  try {
-    const batch = writeBatch(db);
-    const now = serverTimestamp();
+function populateLocalDemoData(actorUid = 'local_super_admin'): void {
+  const nowIso = new Date().toISOString();
+  const today = getTodayDateStr();
 
-    // 1. School settings
-    batch.set(doc(db, 'school_settings', 'main'), {
-      ...DEFAULT_SCHOOL_SETTINGS,
+  // 1. School settings
+  seedRawDoc('school_settings', 'main', {
+    ...DEFAULT_SCHOOL_SETTINGS,
+    updatedBy: actorUid,
+    updatedAt: nowIso,
+  });
+
+  // 2. Banners
+  for (const banner of DEFAULT_DEMO_BANNERS) {
+    seedRawDoc('home_banners', banner.id, {
+      titleBn: banner.titleBn,
+      titleEn: banner.titleEn,
+      descriptionBn: banner.descriptionBn || '',
+      descriptionEn: banner.descriptionEn || '',
+      imageUrl: banner.imageUrl,
+      order: banner.order,
+      active: banner.active,
+      createdBy: actorUid,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+  }
+
+  // 3. Notices
+  for (const notice of DEFAULT_DEMO_NOTICES) {
+    seedRawDoc('notices', notice.id, {
+      titleBn: notice.titleBn,
+      titleEn: notice.titleEn,
+      bodyBn: notice.bodyBn,
+      bodyEn: notice.bodyEn,
+      category: notice.category,
+      audience: notice.audience,
+      pinned: notice.pinned,
+      publishDate: notice.publishDate,
+      status: notice.status,
+      createdBy: actorUid,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+  }
+
+  // 4. Teachers Public + Private + QR Tokens
+  const samplePhones = ['+8801711000101', '+8801711000102', '+8801711000103'];
+  const teacherUids = ['local_head_teacher', 'local_teacher_1', ''];
+  DEFAULT_DEMO_TEACHERS_PUBLIC.forEach((teacher, idx) => {
+    seedRawDoc('teacher_public_profiles', teacher.id, {
+      teacherCode: teacher.teacherCode,
+      roleType: teacher.roleType || 'teacher',
+      nameBn: teacher.nameBn,
+      nameEn: teacher.nameEn,
+      designationBn: teacher.designationBn,
+      designationEn: teacher.designationEn,
+      subject: teacher.subject,
+      qualification: teacher.qualification || '',
+      experience: teacher.experience || '',
+      joiningDate: teacher.joiningDate || '2020-01-15',
+      photoUrl: teacher.photoUrl || '',
+      bioBn: teacher.bioBn || '',
+      bioEn: teacher.bioEn || '',
+      assignedClasses: teacher.assignedClasses || [],
+      status: teacher.status,
       updatedBy: actorUid,
-      updatedAt: now,
+      updatedAt: nowIso,
     });
-
-    // 2. Banners (3)
-    for (const banner of DEFAULT_DEMO_BANNERS) {
-      batch.set(doc(db, 'home_banners', banner.id), {
-        titleBn: banner.titleBn,
-        titleEn: banner.titleEn,
-        descriptionBn: banner.descriptionBn || '',
-        descriptionEn: banner.descriptionEn || '',
-        imageUrl: banner.imageUrl,
-        order: banner.order,
-        active: banner.active,
-        createdBy: actorUid,
-        createdAt: now,
-        updatedAt: now,
-      });
-    }
-
-    // 3. Notices (2)
-    for (const notice of DEFAULT_DEMO_NOTICES) {
-      batch.set(doc(db, 'notices', notice.id), {
-        titleBn: notice.titleBn,
-        titleEn: notice.titleEn,
-        bodyBn: notice.bodyBn,
-        bodyEn: notice.bodyEn,
-        category: notice.category,
-        audience: notice.audience,
-        pinned: notice.pinned,
-        publishDate: notice.publishDate,
-        status: notice.status,
-        createdBy: actorUid,
-        createdAt: now,
-        updatedAt: now,
-      });
-    }
-
-    // 4. Teachers Public + Private (3)
-    const samplePhones = ['+8801711000101', '+8801711000102', '+8801711000103'];
-    DEFAULT_DEMO_TEACHERS_PUBLIC.forEach((teacher, idx) => {
-      batch.set(doc(db, 'teacher_public_profiles', teacher.id), {
-        teacherCode: teacher.teacherCode,
-        roleType: teacher.roleType || 'teacher',
-        nameBn: teacher.nameBn,
-        nameEn: teacher.nameEn,
-        designationBn: teacher.designationBn,
-        designationEn: teacher.designationEn,
-        subject: teacher.subject,
-        qualification: teacher.qualification || '',
-        experience: teacher.experience || '',
-        joiningDate: teacher.joiningDate || '2020-01-15',
-        photoUrl: teacher.photoUrl || '',
-        bioBn: teacher.bioBn || '',
-        bioEn: teacher.bioEn || '',
-        assignedClasses: teacher.assignedClasses || [],
-        status: teacher.status,
-        updatedBy: actorUid,
-        updatedAt: now,
-      });
-      batch.set(doc(db, 'teachers', teacher.id), {
-        teacherCode: teacher.teacherCode,
-        roleType: 'teacher',
-        nameBn: teacher.nameBn,
-        nameEn: teacher.nameEn,
-        designationBn: teacher.designationBn,
-        designationEn: teacher.designationEn,
-        subject: teacher.subject,
-        qualification: teacher.qualification || '',
-        experience: teacher.experience || '',
-        joiningDate: teacher.joiningDate || '2020-01-15',
-        bioBn: teacher.bioBn || '',
-        bioEn: teacher.bioEn || '',
-        phone: samplePhones[idx] || '+8801711000199',
-        email: `${teacher.teacherCode.toLowerCase()}@provatibidyapith.edu.bd`,
-        salaryAmount: idx === 0 ? 48000 : 34000,
-        assignedClasses: teacher.assignedClasses || [],
-        photoUrl: teacher.photoUrl || '',
-        status: teacher.status,
-        createdBy: actorUid,
-        createdAt: now,
-        updatedAt: now,
-      });
-      const tQr = `QR_${teacher.teacherCode.replace(/[^a-zA-Z0-9]/g, '_')}`;
-      batch.set(doc(db, 'qr_tokens', tQr), {
-        token: tQr,
-        holderType: 'teacher',
-        studentId: teacher.id,
-        studentCode: teacher.teacherCode,
-        nameBn: teacher.nameBn,
-        nameEn: teacher.nameEn,
-        className: 'Faculty',
-        section: teacher.subject.slice(0, 35) || 'Staff',
-        roll: teacher.teacherCode,
-        designationBn: teacher.designationBn,
-        designationEn: teacher.designationEn,
-        subject: teacher.subject,
-        photoUrl: teacher.photoUrl || '',
-        active: true,
-        createdBy: actorUid,
-        createdAt: now,
-        updatedAt: now,
-      });
-    });
-
-    // 5. Students Public + Private + QR Tokens (3)
-    const guardianPhones = ['+8801712345001', '+8801712345002', '+8801712345003'];
-    const guardianNames = ['করিম উদ্দিন আহমেদ', 'সালমা আক্তার', 'ইকবাল হোসেন'];
-    DEFAULT_DEMO_STUDENTS_PUBLIC.forEach((student, idx) => {
-      batch.set(doc(db, 'student_public_profiles', student.id), {
-        studentCode: student.studentCode,
-        nameBn: student.nameBn,
-        nameEn: student.nameEn,
-        className: student.className,
-        section: student.section,
-        roll: student.roll,
-        academicYear: student.academicYear,
-        photoUrl: '',
-        bioBn: student.bioBn || '',
-        bioEn: student.bioEn || '',
-        status: student.status,
-        updatedBy: actorUid,
-        updatedAt: now,
-      });
-
-      batch.set(doc(db, 'students', student.id), {
-        studentCode: student.studentCode,
-        admissionNo: `ADM-2026-0${idx + 1}`,
-        nameBn: student.nameBn,
-        nameEn: student.nameEn,
-        photoUrl: '',
-        dob: '2011-05-14',
-        gender: idx === 1 ? 'Female' : 'Male',
-        bloodGroup: idx === 0 ? 'O+' : idx === 1 ? 'A+' : 'B+',
-        address: 'Dhanmondi, Dhaka-1205',
-        className: student.className,
-        section: student.section,
-        roll: student.roll,
-        academicYear: student.academicYear,
-        admissionDate: '2026-01-10',
-        guardianName: guardianNames[idx],
-        guardianRelation: idx === 1 ? 'Mother' : 'Father',
-        guardianPhone: guardianPhones[idx],
-        guardianOptIn: true,
-        status: student.status,
-        createdBy: actorUid,
-        createdAt: now,
-        updatedAt: now,
-      });
-
-      const tokenStr = `QR_${student.studentCode.replace(/[^a-zA-Z0-9]/g, '_')}`;
-      batch.set(doc(db, 'qr_tokens', tokenStr), {
-        token: tokenStr,
-        studentId: student.id,
-        studentCode: student.studentCode,
-        nameBn: student.nameBn,
-        nameEn: student.nameEn,
-        className: student.className,
-        section: student.section,
-        roll: student.roll,
-        photoUrl: '',
-        active: true,
-        createdBy: actorUid,
-        createdAt: now,
-        updatedAt: now,
-      });
-    });
-
-    // 6. Scanner Devices (2)
-    batch.set(doc(db, 'scanner_devices', 'gate_entry_01'), {
-      deviceCode: 'GATE-ENTRY-01',
-      name: 'Main Gate Entry Scanner',
-      location: 'Main Campus Gate A',
-      mode: 'Entry',
-      active: true,
-      online: true,
-      lastSeenAt: new Date().toISOString(),
+    seedRawDoc('teachers', teacher.id, {
+      teacherCode: teacher.teacherCode,
+      roleType: idx === 0 ? 'head_teacher' : 'teacher',
+      nameBn: teacher.nameBn,
+      nameEn: teacher.nameEn,
+      designationBn: teacher.designationBn,
+      designationEn: teacher.designationEn,
+      subject: teacher.subject,
+      qualification: teacher.qualification || '',
+      experience: teacher.experience || '',
+      joiningDate: teacher.joiningDate || '2020-01-15',
+      bioBn: teacher.bioBn || '',
+      bioEn: teacher.bioEn || '',
+      phone: samplePhones[idx] || '+8801711000199',
+      email: `${teacher.teacherCode.toLowerCase()}@provatibidyapith.edu.bd`,
+      salaryAmount: idx === 0 ? 48000 : 34000,
+      assignedClasses: teacher.assignedClasses || [],
+      photoUrl: teacher.photoUrl || '',
+      ...(teacherUids[idx] ? { ownerUid: teacherUids[idx] } : {}),
+      status: teacher.status,
       createdBy: actorUid,
-      createdAt: now,
-      updatedAt: now,
+      createdAt: nowIso,
+      updatedAt: nowIso,
     });
-    batch.set(doc(db, 'scanner_devices', 'gate_exit_01'), {
-      deviceCode: 'GATE-EXIT-01',
-      name: 'Main Gate Exit Scanner',
-      location: 'Main Campus Gate B',
-      mode: 'Exit',
+    const tQr = `QR_${teacher.teacherCode.replace(/[^a-zA-Z0-9]/g, '_')}`;
+    seedRawDoc('qr_tokens', tQr, {
+      token: tQr,
+      holderType: idx === 0 ? 'head_teacher' : 'teacher',
+      studentId: teacher.id,
+      studentCode: teacher.teacherCode,
+      nameBn: teacher.nameBn,
+      nameEn: teacher.nameEn,
+      className: 'Faculty',
+      section: teacher.subject.slice(0, 35) || 'Staff',
+      roll: teacher.teacherCode,
+      designationBn: teacher.designationBn,
+      designationEn: teacher.designationEn,
+      subject: teacher.subject,
+      photoUrl: teacher.photoUrl || '',
       active: true,
-      online: true,
-      lastSeenAt: new Date().toISOString(),
       createdBy: actorUid,
-      createdAt: now,
-      updatedAt: now,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+  });
+
+  // 5. Students Public + Private + QR Tokens
+  const guardianPhones = ['+8801712345001', '+8801712345002', '+8801712345003'];
+  const guardianNames = ['করিম উদ্দিন আহমেদ', 'সালমা আক্তার', 'ইকবাল হোসেন'];
+  DEFAULT_DEMO_STUDENTS_PUBLIC.forEach((student, idx) => {
+    seedRawDoc('student_public_profiles', student.id, {
+      studentCode: student.studentCode,
+      nameBn: student.nameBn,
+      nameEn: student.nameEn,
+      className: student.className,
+      section: student.section,
+      roll: student.roll,
+      academicYear: student.academicYear,
+      photoUrl: '',
+      bioBn: student.bioBn || '',
+      bioEn: student.bioEn || '',
+      status: student.status,
+      updatedBy: actorUid,
+      updatedAt: nowIso,
     });
 
-    // 7. Sample Fee & Finance Ledger
-    batch.set(doc(db, 'student_fees', 'demo_fee_1'), {
-      studentId: 'demo_student_1',
-      studentCode: 'STD-2026-001',
-      studentNameBn: 'রাফসান করিম',
-      studentNameEn: 'Rafsan Karim',
-      className: 'Class 9',
-      feeType: 'Monthly_Tuition',
-      monthLabel: 'December 2026',
-      amountDue: 1800,
-      discount: 0,
-      fine: 0,
-      amountPaid: 1800,
-      status: 'Paid',
-      receiptNo: 'RCP-2026-1001',
-      paymentMethod: 'Cash',
-      paidDate: '2026-12-02',
-      collectedBy: actorUid,
-      createdAt: now,
-      updatedAt: now,
+    seedRawDoc('students', student.id, {
+      studentCode: student.studentCode,
+      admissionNo: `ADM-2026-0${idx + 1}`,
+      nameBn: student.nameBn,
+      nameEn: student.nameEn,
+      photoUrl: '',
+      dob: '2011-05-14',
+      gender: idx === 1 ? 'Female' : 'Male',
+      bloodGroup: idx === 0 ? 'O+' : idx === 1 ? 'A+' : 'B+',
+      address: 'Dhanmondi, Dhaka-1205',
+      className: student.className,
+      section: student.section,
+      roll: student.roll,
+      academicYear: student.academicYear,
+      admissionDate: '2026-01-10',
+      guardianName: guardianNames[idx],
+      guardianRelation: idx === 1 ? 'Mother' : 'Father',
+      guardianPhone: guardianPhones[idx],
+      guardianOptIn: true,
+      ...(idx === 0
+        ? {
+            ownerUid: 'local_student_1',
+            parentUid: 'local_parent_1',
+            portalUserId: 'student1',
+            parentPortalUserId: 'parent1',
+          }
+        : {}),
+      status: student.status,
+      createdBy: actorUid,
+      createdAt: nowIso,
+      updatedAt: nowIso,
     });
 
-    batch.set(doc(db, 'finance_ledger', 'demo_ledger_1'), {
-      type: 'Income',
-      category: 'Tuition Fees',
-      description: 'December tuition collection batch #1 (Demo)',
-      amount: 1800,
-      accountType: 'Cash',
-      date: '2026-12-02',
-      referenceNo: 'RCP-2026-1001',
-      recordedBy: actorUid,
-      createdAt: now,
+    const tokenStr = `QR_${student.studentCode.replace(/[^a-zA-Z0-9]/g, '_')}`;
+    seedRawDoc('qr_tokens', tokenStr, {
+      token: tokenStr,
+      studentId: student.id,
+      studentCode: student.studentCode,
+      nameBn: student.nameBn,
+      nameEn: student.nameEn,
+      className: student.className,
+      section: student.section,
+      roll: student.roll,
+      photoUrl: '',
+      active: true,
+      createdBy: actorUid,
+      createdAt: nowIso,
+      updatedAt: nowIso,
     });
+  });
 
-    const seededSummary = computeSchoolSummary({
-      settings: DEFAULT_SCHOOL_SETTINGS,
-      students: DEFAULT_DEMO_STUDENTS_PUBLIC,
-      teachers: DEFAULT_DEMO_TEACHERS_PUBLIC,
-      notices: DEFAULT_DEMO_NOTICES,
-      banners: DEFAULT_DEMO_BANNERS,
-    });
-    batch.set(
-      doc(db, 'school_summary', 'main'),
-      buildFirestoreSchoolSummaryPayload(seededSummary, actorUid, now)
-    );
+  // 6. Scanner Devices
+  seedRawDoc('scanner_devices', 'gate_entry_01', {
+    deviceCode: 'GATE-ENTRY-01',
+    name: 'Main Gate Entry Scanner',
+    location: 'Main Campus Gate A',
+    mode: 'Entry',
+    active: true,
+    online: true,
+    lastSeenAt: nowIso,
+    createdBy: actorUid,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+  seedRawDoc('scanner_devices', 'gate_exit_01', {
+    deviceCode: 'GATE-EXIT-01',
+    name: 'Main Gate Exit Scanner',
+    location: 'Main Campus Gate B',
+    mode: 'Exit',
+    active: true,
+    online: true,
+    lastSeenAt: nowIso,
+    createdBy: actorUid,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
 
-    await batch.commit();
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, 'demo_seed_batch');
-  }
+  // 7. Sample Attendance Events
+  seedRawDoc('attendance_events', 'demo_att_1', {
+    personType: 'student',
+    studentId: 'demo_student_1',
+    studentCode: 'STD-2026-001',
+    studentNameBn: 'রাফসান করিম',
+    studentNameEn: 'Rafsan Karim',
+    className: 'Class 9',
+    section: 'A',
+    date: today,
+    timeLabel: '07:55 AM',
+    eventType: 'Entry',
+    deviceId: 'gate_entry_01',
+    deviceName: 'Main Gate Entry Scanner',
+    qrToken: 'QR_STD_2026_001',
+    operationId: 'demo_op_att_1',
+    isLate: false,
+    ownerUid: 'local_student_1',
+    parentUid: 'local_parent_1',
+    recordedBy: actorUid,
+    createdAt: nowIso,
+  });
+  seedRawDoc('attendance_events', 'demo_att_2', {
+    personType: 'student',
+    studentId: 'demo_student_2',
+    studentCode: 'STD-2026-002',
+    studentNameBn: 'তাসনিম তাবাসসুম',
+    studentNameEn: 'Tasnim Tabassum',
+    className: 'Class 9',
+    section: 'A',
+    date: today,
+    timeLabel: '08:02 AM',
+    eventType: 'Entry',
+    deviceId: 'gate_entry_01',
+    deviceName: 'Main Gate Entry Scanner',
+    qrToken: 'QR_STD_2026_002',
+    operationId: 'demo_op_att_2',
+    isLate: false,
+    recordedBy: actorUid,
+    createdAt: nowIso,
+  });
+
+  // 8. Sample Daily Evaluation
+  seedRawDoc('daily_evaluations', 'demo_eval_1', {
+    date: today,
+    className: 'Class 9',
+    section: 'A',
+    subject: 'গণিত',
+    studentId: 'demo_student_1',
+    studentCode: 'STD-2026-001',
+    studentNameBn: 'রাফসান করিম',
+    studentNameEn: 'Rafsan Karim',
+    homeworkStatus: 'Done',
+    classworkStatus: 'Done',
+    participation: 'Good',
+    preparation: 'Good',
+    behavior: 'Good',
+    comment: 'শ্রেণিতে খুব মনোযোগী ছিল।',
+    teacherUid: 'local_teacher_1',
+    teacherName: 'মোঃ তানভীর আহমেদ',
+    operationId: 'demo_op_eval_1',
+    ownerUid: 'local_student_1',
+    parentUid: 'local_parent_1',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+
+  // 9. Sample Exam Marks
+  seedRawDoc('exam_marks', 'demo_mark_1', {
+    examId: 'annual_2026',
+    examNameBn: 'বার্ষিক পরীক্ষা ২০২৬',
+    examNameEn: 'Annual Exam 2026',
+    academicYear: '2026',
+    studentId: 'demo_student_1',
+    studentCode: 'STD-2026-001',
+    studentNameBn: 'রাফসান করিম',
+    studentNameEn: 'Rafsan Karim',
+    className: 'Class 9',
+    section: 'A',
+    roll: '01',
+    subject: 'গণিত',
+    marksObtained: 88,
+    fullMarks: 100,
+    passMarks: 33,
+    grade: 'A+',
+    gpa: 5.0,
+    published: true,
+    ownerUid: 'local_student_1',
+    parentUid: 'local_parent_1',
+    recordedBy: actorUid,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+  seedRawDoc('exam_marks', 'demo_mark_2', {
+    examId: 'annual_2026',
+    examNameBn: 'বার্ষিক পরীক্ষা ২০২৬',
+    examNameEn: 'Annual Exam 2026',
+    academicYear: '2026',
+    studentId: 'demo_student_1',
+    studentCode: 'STD-2026-001',
+    studentNameBn: 'রাফসান করিম',
+    studentNameEn: 'Rafsan Karim',
+    className: 'Class 9',
+    section: 'A',
+    roll: '01',
+    subject: 'ইংরেজি',
+    marksObtained: 78,
+    fullMarks: 100,
+    passMarks: 33,
+    grade: 'A',
+    gpa: 4.0,
+    published: true,
+    ownerUid: 'local_student_1',
+    parentUid: 'local_parent_1',
+    recordedBy: actorUid,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+
+  // 10. Sample Fees & Finance Ledger
+  seedRawDoc('student_fees', 'demo_fee_1', {
+    studentId: 'demo_student_1',
+    studentCode: 'STD-2026-001',
+    studentNameBn: 'রাফসান করিম',
+    studentNameEn: 'Rafsan Karim',
+    className: 'Class 9',
+    feeType: 'Monthly_Tuition',
+    monthLabel: 'December 2026',
+    amountDue: 1800,
+    discount: 0,
+    fine: 0,
+    amountPaid: 1800,
+    status: 'Paid',
+    receiptNo: 'RCP-2026-1001',
+    paymentMethod: 'Cash',
+    paidDate: '2026-12-02',
+    ownerUid: 'local_student_1',
+    parentUid: 'local_parent_1',
+    collectedBy: actorUid,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+  seedRawDoc('student_fees', 'demo_fee_2', {
+    studentId: 'demo_student_2',
+    studentCode: 'STD-2026-002',
+    studentNameBn: 'তাসনিম তাবাসসুম',
+    studentNameEn: 'Tasnim Tabassum',
+    className: 'Class 9',
+    feeType: 'Monthly_Tuition',
+    monthLabel: 'December 2026',
+    amountDue: 1800,
+    discount: 0,
+    fine: 0,
+    amountPaid: 0,
+    status: 'Unpaid',
+    collectedBy: actorUid,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+
+  seedRawDoc('finance_ledger', 'demo_ledger_1', {
+    type: 'Income',
+    category: 'Tuition Fees',
+    description: 'December tuition collection batch #1 (Demo)',
+    amount: 1800,
+    accountType: 'Cash',
+    date: '2026-12-02',
+    referenceNo: 'RCP-2026-1001',
+    recordedBy: actorUid,
+    createdAt: nowIso,
+  });
+  seedRawDoc('finance_ledger', 'demo_ledger_2', {
+    type: 'Expense',
+    category: 'Utilities',
+    description: 'Electricity bill — Main Academic Building (Demo)',
+    amount: 4500,
+    accountType: 'Bank',
+    date: '2026-12-05',
+    referenceNo: 'EXP-2026-204',
+    recordedBy: actorUid,
+    createdAt: nowIso,
+  });
+
+  // 11. Sample Digital Library Book
+  seedRawDoc('library_books', 'demo_book_1', {
+    titleBn: 'মাধ্যমিক গণিত সহায়িকা ২০২৬',
+    titleEn: 'Secondary Mathematics Guide 2026',
+    author: 'প্রভাতী একাডেমিক টিম',
+    category: 'Textbook',
+    description: 'নবম ও দশম শ্রেণির শিক্ষার্থীদের জন্য অনুশীলনী ও সমাধান।',
+    visibility: 'Public',
+    coverUrl: SCHOOL_IMAGES.scienceFair,
+    pdfUrl: 'https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf',
+    pdfFileName: 'math-guide-2026.pdf',
+    pdfSizeBytes: 13264,
+    published: true,
+    createdBy: actorUid,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+
+  // 12. Sample Notification
+  seedRawDoc('user_notifications', 'demo_notif_1', {
+    recipientUid: 'local_student_1',
+    studentId: 'demo_student_1',
+    category: 'notice',
+    messageTypeKey: 'notice_alert',
+    titleBn: 'বার্ষিক পরীক্ষার সময়সূচি প্রকাশিত হয়েছে',
+    titleEn: 'Annual Exam Schedule Published',
+    bodyBn: 'আগামী ১০ ডিসেম্বর থেকে বার্ষিক পরীক্ষা শুরু হবে। সকাল ৮:০০টার আগে QR আইডি কার্ডসহ উপস্থিত থাকুন।',
+    bodyEn: 'Annual exams start on Dec 10. Please arrive before 8:00 AM with your QR ID card.',
+    senderName: 'ড. শামসুন নাহার বেগম',
+    senderRole: 'head_teacher',
+    showPopup: false,
+    popupDismissed: true,
+    read: false,
+    deliveryStatus: 'Sent',
+    pushStatus: 'Sent',
+    eventTime: nowIso,
+    serverSyncTime: nowIso,
+    createdAt: nowIso,
+  });
+
+  // 13. Central Summary
+  const seededSummary = computeSchoolSummary({
+    settings: DEFAULT_SCHOOL_SETTINGS,
+    students: DEFAULT_DEMO_STUDENTS_PUBLIC,
+    teachers: DEFAULT_DEMO_TEACHERS_PUBLIC,
+    notices: DEFAULT_DEMO_NOTICES,
+    banners: DEFAULT_DEMO_BANNERS,
+    attendance: [
+      { date: today, eventType: 'Entry', personType: 'student' },
+      { date: today, eventType: 'Entry', personType: 'student' },
+    ],
+    evaluations: [{ date: today }],
+  });
+  seedRawDoc(
+    'school_summary',
+    'main',
+    buildSchoolSummaryPayload(seededSummary, actorUid, nowIso)
+  );
+}
+
+registerInitialStoreSeeder(() => populateLocalDemoData('local_super_admin'));
+
+export async function seedSampleSchoolData(_actorUid: string): Promise<void> {
+  resetAllLocalData();
 }

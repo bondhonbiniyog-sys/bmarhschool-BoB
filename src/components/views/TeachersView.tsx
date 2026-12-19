@@ -13,8 +13,7 @@ import {
   ClipboardCheck,
   CheckCircle2,
 } from 'lucide-react';
-import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
-import { createSecondaryFirebaseUser, db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { createLocalUserAccount, doc, handleStoreError, localDb as db, OperationType, serverTimestamp, writeBatch } from '../../lib/localStore';
 import { useT } from '../../i18n/translations';
 import {
   formatMessageTemplate,
@@ -378,13 +377,13 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
         ];
 
         if (qrPayload) {
-          const { id: _dropQrId, ...qrFirestoreFields } = qrPayload;
+          const { id: _dropQrId, ...qrFields } = qrPayload;
           void _dropQrId;
           secondaryWrites.push({
             collection: 'qr_tokens',
             docId: qrTokenId,
             data: {
-              ...qrFirestoreFields,
+              ...qrFields,
               createdBy: user.uid,
             },
           });
@@ -438,10 +437,11 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
       let createdPortalAuth: { uid: string; email: string; userId: string } | null = null;
       if (trimmedPortalId && trimmedPassword.length >= 6) {
         try {
-          createdPortalAuth = await createSecondaryFirebaseUser(
+          createdPortalAuth = await createLocalUserAccount(
             trimmedPortalId,
             trimmedPassword,
-            form.nameBn.trim() || form.nameEn.trim()
+            form.nameBn.trim() || form.nameEn.trim(),
+            mapTeacherCategoryToUserRole(form.roleType)
           );
           privatePayload.ownerUid = createdPortalAuth.uid;
           if (qrPayload) {
@@ -451,7 +451,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
           setFormError(
             authErr instanceof Error
               ? authErr.message
-              : 'Failed to create Firebase Auth account for teacher/staff.'
+              : 'Failed to create local account for teacher/staff.'
           );
           setSaving(false);
           return;
@@ -461,15 +461,12 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
       const batch = writeBatch(db);
       const now = serverTimestamp();
 
-      const hasFirestoreCreatedAt = Boolean(
-        editing?.createdAt &&
-          typeof (editing.createdAt as { toMillis?: unknown }).toMillis === 'function'
-      );
+      const hasCreatedAt = Boolean(editing?.createdAt);
 
       privatePayload.updatedAt = now;
       if (editing) {
         privatePayload.createdBy = editing.createdBy || user.uid;
-        privatePayload.createdAt = hasFirestoreCreatedAt ? editing.createdAt : now;
+        privatePayload.createdAt = hasCreatedAt ? editing.createdAt : now;
       } else {
         privatePayload.createdBy = user.uid;
         privatePayload.createdAt = now;
@@ -503,10 +500,10 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
       });
 
       if (qrPayload) {
-        const { id: _dropQrId, ...qrFirestoreFields } = qrPayload;
+        const { id: _dropQrId, ...qrFields } = qrPayload;
         void _dropQrId;
         batch.set(doc(db, 'qr_tokens', qrTokenId), {
-          ...qrFirestoreFields,
+          ...qrFields,
           createdBy: user.uid,
           createdAt: now,
           updatedAt: now,
@@ -564,7 +561,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
         await onPendingChanged?.();
         setShowModal(false);
       } else {
-        handleFirestoreError(err, OperationType.WRITE, 'teachers');
+        handleStoreError(err, OperationType.WRITE, 'teachers');
       }
     } finally {
       setSaving(false);
@@ -667,7 +664,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
 
       await batch.commit();
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'qr_tokens');
+      handleStoreError(err, OperationType.WRITE, 'qr_tokens');
     }
   };
 
@@ -776,7 +773,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
           : 'Message delivered successfully.'
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'messages');
+      handleStoreError(err, OperationType.WRITE, 'messages');
     } finally {
       setSaving(false);
     }
@@ -848,7 +845,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
         setSelectedTeacher(null);
       }
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `teachers/${item.id}`);
+      handleStoreError(err, OperationType.DELETE, `teachers/${item.id}`);
     }
   };
 

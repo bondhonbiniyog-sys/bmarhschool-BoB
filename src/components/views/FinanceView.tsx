@@ -13,8 +13,7 @@ import {
   Eye,
   Search,
 } from 'lucide-react';
-import { deleteDoc, doc, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { deleteDoc, doc, handleStoreError, localAuth as auth, localDb as db, OperationType, serverTimestamp, updateDoc, writeBatch } from '../../lib/localStore';
 import { downloadFeeReceiptPdf } from '../../lib/pdfReceipt';
 import { hasPermission } from '../../lib/permissions';
 import {
@@ -130,7 +129,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
   const [purgeError, setPurgeError] = useState<string | null>(null);
   const [purgeBusy, setPurgeBusy] = useState(false);
 
-  // Keep selectedClass and studentId synchronized when Firestore students snapshot arrives or class changes
+  // Keep selectedClass and studentId synchronized when students list updates or class changes
   useEffect(() => {
     if (students.length === 0) {
       setStudentId('');
@@ -655,7 +654,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
             : `Failed to record fee: ${msg}`,
       });
       if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('insufficient')) {
-        handleFirestoreError(err, OperationType.WRITE, 'student_fees');
+        handleStoreError(err, OperationType.WRITE, 'student_fees');
       }
     } finally {
       setSaving(false);
@@ -874,7 +873,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
             : `Fee updated (Total paid: ৳${nextTotalPaid}, Status: ${nextStatus})`,
       });
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `student_fees/${editingFee.id}`);
+      handleStoreError(err, OperationType.UPDATE, `student_fees/${editingFee.id}`);
     } finally {
       setSaving(false);
     }
@@ -916,7 +915,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
             : `Deleted fee record (${fee.receiptNo || fee.studentCode}).`,
       });
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `student_fees/${fee.id}`);
+      handleStoreError(err, OperationType.DELETE, `student_fees/${fee.id}`);
     } finally {
       setSaving(false);
     }
@@ -984,7 +983,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
       const msg = err instanceof Error ? err.message : String(err);
       setFeedback({ type: 'err', text: msg });
       if (msg.toLowerCase().includes('permission')) {
-        handleFirestoreError(err, OperationType.WRITE, 'finance_ledger');
+        handleStoreError(err, OperationType.WRITE, 'finance_ledger');
       }
     } finally {
       setSaving(false);
@@ -1061,7 +1060,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         text: lang === 'bn' ? 'দৈনিক ক্যাশবুক এন্ট্রি আপডেট হয়েছে।' : 'Cashbook entry updated.',
       });
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `finance_ledger/${editingLedger.id}`);
+      handleStoreError(err, OperationType.UPDATE, `finance_ledger/${editingLedger.id}`);
     } finally {
       setSaving(false);
     }
@@ -1109,7 +1108,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         text: lang === 'bn' ? 'ক্যাশবুক এন্ট্রি মুছে ফেলা হয়েছে।' : 'Cashbook entry deleted.',
       });
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `finance_ledger/${entry.id}`);
+      handleStoreError(err, OperationType.DELETE, `finance_ledger/${entry.id}`);
     } finally {
       setSaving(false);
     }

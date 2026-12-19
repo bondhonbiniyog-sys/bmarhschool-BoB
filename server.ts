@@ -20,87 +20,12 @@ const ALLOWED_CLOUDINARY_FOLDERS = new Set([
   'school/restored',
 ]);
 
-interface FirebaseWebConfig {
-  projectId: string;
-  appId: string;
-  apiKey: string;
-  authDomain: string;
-  firestoreDatabaseId: string;
-  storageBucket?: string;
-  messagingSenderId?: string;
-  measurementId?: string;
-}
-
 function readEnvStr(...names: string[]): string {
   for (const name of names) {
     const val = process.env[name]?.trim();
     if (val) return val;
   }
   return '';
-}
-
-function parseFirebaseConfigFromEnv(): FirebaseWebConfig | null {
-  const rawJson = readEnvStr('FIREBASE_CONFIG', 'FIREBASE_CONFIG_JSON', 'VITE_FIREBASE_CONFIG');
-  if (rawJson) {
-    try {
-      const p = JSON.parse(rawJson) as Record<string, unknown>;
-      const projectId = String(p.projectId || '').trim();
-      const apiKey = String(p.apiKey || '').trim();
-      const appId = String(p.appId || '').trim();
-      const authDomain = String(
-        p.authDomain || (projectId ? `${projectId}.firebaseapp.com` : '')
-      ).trim();
-      if (projectId && apiKey && appId && authDomain) {
-        return {
-          projectId,
-          apiKey,
-          appId,
-          authDomain,
-          firestoreDatabaseId:
-            readEnvStr('FIREBASE_FIRESTORE_DATABASE_ID', 'VITE_FIREBASE_FIRESTORE_DATABASE_ID') ||
-            String(p.firestoreDatabaseId || '(default)').trim() ||
-            '(default)',
-          storageBucket:
-            readEnvStr('FIREBASE_STORAGE_BUCKET', 'VITE_FIREBASE_STORAGE_BUCKET') ||
-            String(p.storageBucket || '').trim(),
-          messagingSenderId:
-            readEnvStr('FIREBASE_MESSAGING_SENDER_ID', 'VITE_FIREBASE_MESSAGING_SENDER_ID') ||
-            String(p.messagingSenderId || '').trim(),
-          measurementId:
-            readEnvStr('FIREBASE_MEASUREMENT_ID', 'VITE_FIREBASE_MEASUREMENT_ID') ||
-            String(p.measurementId || '').trim(),
-        };
-      }
-    } catch {
-      // Ignore malformed JSON
-    }
-  }
-
-  const projectId = readEnvStr('FIREBASE_PROJECT_ID', 'VITE_FIREBASE_PROJECT_ID');
-  const apiKey = readEnvStr('FIREBASE_API_KEY', 'VITE_FIREBASE_API_KEY');
-  const appId = readEnvStr('FIREBASE_APP_ID', 'VITE_FIREBASE_APP_ID');
-  const authDomain =
-    readEnvStr('FIREBASE_AUTH_DOMAIN', 'VITE_FIREBASE_AUTH_DOMAIN') ||
-    (projectId ? `${projectId}.firebaseapp.com` : '');
-
-  if (projectId && apiKey && appId && authDomain) {
-    return {
-      projectId,
-      apiKey,
-      appId,
-      authDomain,
-      firestoreDatabaseId:
-        readEnvStr('FIREBASE_FIRESTORE_DATABASE_ID', 'VITE_FIREBASE_FIRESTORE_DATABASE_ID') ||
-        '(default)',
-      storageBucket: readEnvStr('FIREBASE_STORAGE_BUCKET', 'VITE_FIREBASE_STORAGE_BUCKET'),
-      messagingSenderId: readEnvStr(
-        'FIREBASE_MESSAGING_SENDER_ID',
-        'VITE_FIREBASE_MESSAGING_SENDER_ID'
-      ),
-      measurementId: readEnvStr('FIREBASE_MEASUREMENT_ID', 'VITE_FIREBASE_MEASUREMENT_ID'),
-    };
-  }
-  return null;
 }
 
 async function startServer() {
@@ -115,25 +40,12 @@ async function startServer() {
       'VITE_CLOUDINARY_UPLOAD_PRESET',
       'CLOUDINARY_UPLOAD_PRESET'
     );
-    const fb = parseFirebaseConfigFromEnv();
     res.json({
       ok: true,
-      mode: 'static-firebase',
-      firebaseConfigured: Boolean(fb),
+      mode: 'local-in-memory',
       cloudinaryConfigured: Boolean(publicCloudName && publicUploadPreset),
       publicCloudName,
       publicUploadPreset,
-      superAdminEmailConfigured: Boolean(readEnvStr('SUPER_ADMIN_EMAIL', 'VITE_SUPER_ADMIN_EMAIL')),
-    });
-  });
-
-  app.get('/api/firebase-config', (_req: Request, res: Response) => {
-    const config = parseFirebaseConfigFromEnv();
-    res.json({
-      configured: Boolean(config),
-      config,
-      isCustom: false,
-      source: config ? 'env' : 'setup_required',
     });
   });
 

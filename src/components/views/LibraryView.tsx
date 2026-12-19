@@ -15,8 +15,7 @@ import {
   Loader2,
   Users,
 } from 'lucide-react';
-import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { doc, handleStoreError, localAuth as auth, localDb as db, OperationType, serverTimestamp, writeBatch } from '../../lib/localStore';
 import { enqueueOperation } from '../../lib/offlineSync';
 import { useT } from '../../i18n/translations';
 import { getSchoolClassOptions } from '../../lib/schoolTemplates';
@@ -373,7 +372,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       const msg = err instanceof Error ? err.message : String(err);
       setFormError(msg);
       if (msg.toLowerCase().includes('permission')) {
-        handleFirestoreError(err, OperationType.WRITE, 'library_books');
+        handleStoreError(err, OperationType.WRITE, 'library_books');
       }
     } finally {
       setSaving(false);
@@ -427,7 +426,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         });
         return;
       }
-      handleFirestoreError(err, OperationType.DELETE, `library_books/${book.id}`);
+      handleStoreError(err, OperationType.DELETE, `library_books/${book.id}`);
     }
   };
 
@@ -445,16 +444,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       return book.pdfUrl;
     }
 
-    const token = await auth.currentUser?.getIdToken().catch(() => null);
-    if (!token) {
-      throw new Error(
-        lang === 'bn' ? 'PDF পড়ার জন্য লগইন টোকেন পাওয়া যায়নি।' : 'Authentication token required.'
-      );
-    }
-
-    const resp = await fetch(book.pdfUrl, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    const resp = await fetch(book.pdfUrl);
     if (!resp.ok) {
       throw new Error(`Unable to load PDF (${resp.status})`);
     }
