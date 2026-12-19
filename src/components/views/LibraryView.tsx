@@ -15,7 +15,7 @@ import {
   Loader2,
   Users,
 } from 'lucide-react';
-import { doc, handleStoreError, localAuth as auth, localDb as db, OperationType, serverTimestamp, writeBatch } from '../../lib/localStore';
+import { auth, db, doc, handleFirestoreError as handleStoreError, OperationType, serverTimestamp, writeBatch } from '../../lib/firebase';
 import { enqueueOperation } from '../../lib/offlineSync';
 import { useT } from '../../i18n/translations';
 import { getSchoolClassOptions } from '../../lib/schoolTemplates';

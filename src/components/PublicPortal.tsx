@@ -26,7 +26,6 @@ import {
 } from 'lucide-react';
 import { useT } from '../i18n/translations';
 import { SCHOOL_IMAGES } from '../lib/defaultSchoolData';
-import { DEMO_LOGIN_ACCOUNTS } from '../lib/localStore';
 import { isRealFacultyOrStaff } from '../lib/schoolSummary';
 import { PWAInstallButton } from './PWAInstallButton';
 import type {
@@ -56,7 +55,9 @@ interface PublicPortalProps {
   publicBooks?: LibraryBook[];
   user: UserAccount | null;
   isOffline: boolean;
+  onGoogleLogin: () => Promise<string | null>;
   onCredentialLogin: (userId: string, password: string) => Promise<string | null>;
+  onPasswordReset: (email: string) => Promise<{ ok: boolean; message: string }>;
   onOpenPortal: () => void;
   messengerUnreadCount?: number;
   onOpenMessenger?: () => void;
@@ -76,7 +77,9 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
   publicBooks = [],
   user,
   isOffline,
+  onGoogleLogin,
   onCredentialLogin,
+  onPasswordReset,
   onOpenPortal,
   messengerUnreadCount = 0,
   onOpenMessenger,
@@ -101,7 +104,10 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
   const [credPassword, setCredPassword] = useState('');
   const [showCredPassword, setShowCredPassword] = useState(false);
   const [credLoading, setCredLoading] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
+  const [resetLoading, setResetLoading] = useState(false);
   const [credError, setCredError] = useState<string | null>(null);
+  const [credInfo, setCredInfo] = useState<string | null>(null);
 
   useEffect(() => {
     if (activeBanners.length <= 1) return;
@@ -219,6 +225,7 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
   const handleCredSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setCredError(null);
+    setCredInfo(null);
     if (!navigator.onLine) {
       setCredError(t('noInternetLogin'));
       return;
@@ -231,6 +238,41 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
     } else {
       setLoginModalOpen(false);
       setCredPassword('');
+    }
+  };
+
+  const handleGoogleClick = async () => {
+    setCredError(null);
+    setCredInfo(null);
+    if (!navigator.onLine) {
+      setCredError(t('noInternetLogin'));
+      return;
+    }
+    setGoogleLoading(true);
+    const err = await onGoogleLogin();
+    setGoogleLoading(false);
+    if (err) {
+      setCredError(err);
+    } else {
+      setLoginModalOpen(false);
+      setCredPassword('');
+    }
+  };
+
+  const handleForgotPasswordClick = async () => {
+    setCredError(null);
+    setCredInfo(null);
+    if (!navigator.onLine) {
+      setCredError(t('noInternetLogin'));
+      return;
+    }
+    setResetLoading(true);
+    const res = await onPasswordReset(credUserId);
+    setResetLoading(false);
+    if (res.ok) {
+      setCredInfo(res.message);
+    } else {
+      setCredError(res.message);
     }
   };
 
@@ -1012,87 +1054,110 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
               </button>
             </div>
 
-            <form onSubmit={handleCredSubmit} className="space-y-3.5 text-xs">
+            <div className="space-y-4 text-xs">
               <p className="text-slate-500 dark:text-slate-400 leading-relaxed">
                 {lang === 'bn'
-                  ? 'লোকাল ইউজারনেম ও পাসওয়ার্ড দিয়ে লগইন করুন। সব ডেমো অ্যাকাউন্টের পাসওয়ার্ড: 123456 (পেজ রিফ্রেশ করলে ডেটা রিসেট হবে)।'
-                  : 'Sign in with a local username and password. All demo accounts use password: 123456 (data resets on page refresh).'}
+                  ? 'আপনার Google অ্যাকাউন্ট অথবা নিবন্ধিত ইমেইল / User ID ও পাসওয়ার্ড দিয়ে নিরাপদভাবে লগইন করুন।'
+                  : 'Sign in securely with your Google account or registered Email / User ID and password.'}
               </p>
-              <div>
-                <label className="block mb-1 font-medium">Username</label>
-                <input
-                  required
-                  type="text"
-                  autoComplete="username"
-                  value={credUserId}
-                  onChange={(e) => setCredUserId(e.target.value)}
-                  placeholder="superadmin / teacher1 / student1"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                />
-              </div>
-              <div>
-                <label className="block mb-1 font-medium">Password</label>
-                <div className="relative">
-                  <input
-                    type={showCredPassword ? 'text' : 'password'}
-                    required
-                    autoComplete="current-password"
-                    value={credPassword}
-                    onChange={(e) => setCredPassword(e.target.value)}
-                    placeholder="123456"
-                    className="w-full pl-3 pr-10 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowCredPassword((v) => !v)}
-                    aria-label={showCredPassword ? 'Hide password' : 'Show password'}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-                  >
-                    {showCredPassword ? (
-                      <EyeOff className="w-4 h-4" />
-                    ) : (
-                      <Eye className="w-4 h-4" />
-                    )}
-                  </button>
-                </div>
-              </div>
-              {credError && (
-                <p className="text-rose-600 dark:text-rose-400 font-medium">{credError}</p>
-              )}
-              <button
-                type="submit"
-                disabled={credLoading}
-                className="w-full py-2.5 rounded-lg bg-emerald-900 text-white font-medium hover:bg-emerald-800 disabled:opacity-50"
-              >
-                {credLoading ? '...' : t('credentialLogin')}
-              </button>
-            </form>
 
-            <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2 text-[11px]">
-              <p className="font-semibold text-slate-600 dark:text-slate-300">
-                {lang === 'bn' ? 'দ্রুত ডেমো লগইন (ক্লিক করে পূরণ করুন):' : 'Quick Demo Accounts (click to fill):'}
-              </p>
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
-                {DEMO_LOGIN_ACCOUNTS.map((acc) => (
-                  <button
-                    key={acc.username}
-                    type="button"
-                    onClick={() => {
-                      setCredUserId(acc.username);
-                      setCredPassword(acc.password);
-                      setCredError(null);
-                    }}
-                    className="text-left px-2 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 hover:border-emerald-300 dark:hover:border-emerald-700 transition-colors"
-                  >
-                    <div className="font-semibold text-slate-900 dark:text-slate-100 truncate">
-                      {lang === 'bn' ? acc.labelBn : acc.labelEn}
-                    </div>
-                    <div className="font-mono text-[10px] text-slate-500 truncate">
-                      {acc.username}
-                    </div>
-                  </button>
-                ))}
+              <button
+                type="button"
+                disabled={googleLoading || credLoading}
+                onClick={handleGoogleClick}
+                className="w-full py-2.5 px-4 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-100 font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 inline-flex items-center justify-center gap-2 transition-colors"
+              >
+                <ShieldCheck className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
+                <span>
+                  {googleLoading
+                    ? lang === 'bn'
+                      ? 'Google-এ সংযোগ হচ্ছে...'
+                      : 'Connecting to Google...'
+                    : lang === 'bn'
+                      ? 'Google দিয়ে সাইন-ইন করুন'
+                      : 'Sign in with Google'}
+                </span>
+              </button>
+
+              <div className="relative flex items-center py-0.5">
+                <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
+                <span className="shrink mx-3 text-[11px] text-slate-400 uppercase tracking-wider">
+                  {lang === 'bn' ? 'অথবা' : 'OR'}
+                </span>
+                <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
               </div>
+
+              <form onSubmit={handleCredSubmit} className="space-y-3.5">
+                <div>
+                  <label className="block mb-1 font-medium">
+                    {lang === 'bn' ? 'ইমেইল বা User ID' : 'Email or User ID'}
+                  </label>
+                  <input
+                    required
+                    type="text"
+                    autoComplete="username"
+                    value={credUserId}
+                    onChange={(e) => setCredUserId(e.target.value)}
+                    placeholder="name@school.edu / TCH-101"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                  />
+                </div>
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="font-medium">
+                      {lang === 'bn' ? 'পাসওয়ার্ড' : 'Password'}
+                    </label>
+                    <button
+                      type="button"
+                      disabled={resetLoading}
+                      onClick={handleForgotPasswordClick}
+                      className="text-[11px] font-medium text-emerald-800 dark:text-emerald-400 hover:underline disabled:opacity-50"
+                    >
+                      {resetLoading
+                        ? '...'
+                        : lang === 'bn'
+                          ? 'পাসওয়ার্ড ভুলে গেছেন?'
+                          : 'Forgot password?'}
+                    </button>
+                  </div>
+                  <div className="relative">
+                    <input
+                      type={showCredPassword ? 'text' : 'password'}
+                      required
+                      autoComplete="current-password"
+                      value={credPassword}
+                      onChange={(e) => setCredPassword(e.target.value)}
+                      placeholder="••••••"
+                      className="w-full pl-3 pr-10 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowCredPassword((v) => !v)}
+                      aria-label={showCredPassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                    >
+                      {showCredPassword ? (
+                        <EyeOff className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+                {credError && (
+                  <p className="text-rose-600 dark:text-rose-400 font-medium">{credError}</p>
+                )}
+                {credInfo && (
+                  <p className="text-emerald-700 dark:text-emerald-400 font-medium">{credInfo}</p>
+                )}
+                <button
+                  type="submit"
+                  disabled={credLoading || googleLoading}
+                  className="w-full py-2.5 rounded-lg bg-emerald-900 text-white font-medium hover:bg-emerald-800 disabled:opacity-50"
+                >
+                  {credLoading ? '...' : t('credentialLogin')}
+                </button>
+              </form>
             </div>
           </div>
         </div>

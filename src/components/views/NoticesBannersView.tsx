@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Plus, Trash2, Pin } from 'lucide-react';
-import { deleteDoc, doc, handleStoreError, localDb as db, OperationType, serverTimestamp, updateDoc, writeBatch } from '../../lib/localStore';
+import { db, deleteDoc, doc, handleFirestoreError as handleStoreError, OperationType, serverTimestamp, updateDoc, writeBatch } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
 import {
   formatMessageTemplate,

@@ -13,7 +13,7 @@ import {
   Eye,
   Search,
 } from 'lucide-react';
-import { deleteDoc, doc, handleStoreError, localAuth as auth, localDb as db, OperationType, serverTimestamp, updateDoc, writeBatch } from '../../lib/localStore';
+import { auth, db, deleteDoc, doc, handleFirestoreError as handleStoreError, OperationType, serverTimestamp, updateDoc, writeBatch } from '../../lib/firebase';
 import { downloadFeeReceiptPdf } from '../../lib/pdfReceipt';
 import { hasPermission } from '../../lib/permissions';
 import {

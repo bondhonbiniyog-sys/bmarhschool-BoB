@@ -13,7 +13,7 @@ import {
   ClipboardCheck,
   CheckCircle2,
 } from 'lucide-react';
-import { createLocalUserAccount, doc, handleStoreError, localDb as db, OperationType, serverTimestamp, writeBatch } from '../../lib/localStore';
+import { createFirebaseUserAccount, db, doc, handleFirestoreError as handleStoreError, OperationType, serverTimestamp, writeBatch } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
 import {
   formatMessageTemplate,
@@ -437,11 +437,10 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
       let createdPortalAuth: { uid: string; email: string; userId: string } | null = null;
       if (trimmedPortalId && trimmedPassword.length >= 6) {
         try {
-          createdPortalAuth = await createLocalUserAccount(
+          createdPortalAuth = await createFirebaseUserAccount(
             trimmedPortalId,
             trimmedPassword,
-            form.nameBn.trim() || form.nameEn.trim(),
-            mapTeacherCategoryToUserRole(form.roleType)
+            form.nameBn.trim() || form.nameEn.trim()
           );
           privatePayload.ownerUid = createdPortalAuth.uid;
           if (qrPayload) {
@@ -451,7 +450,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
           setFormError(
             authErr instanceof Error
               ? authErr.message
-              : 'Failed to create local account for teacher/staff.'
+              : 'Failed to create Firebase Auth account for teacher/staff.'
           );
           setSaving(false);
           return;

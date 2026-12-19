@@ -1,0 +1,282 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Authenticated user account and RBAC role assignment (PII restricted to owner/admin).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "maxLength": 160 },
+        "email": { "type": "string", "maxLength": 200 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "role": {
+          "type": "string",
+          "enum": [
+            "super_admin",
+            "school_admin",
+            "head_teacher",
+            "teacher",
+            "staff",
+            "accountant",
+            "receptionist",
+            "student",
+            "parent",
+            "scanner"
+          ]
+        },
+        "accountStatus": { "type": "string", "enum": ["active", "disabled"] },
+        "isPrimarySuperAdmin": { "type": "boolean" },
+        "emailVerified": { "type": "boolean" },
+        "linkedStudentId": { "type": "string", "maxLength": 128 },
+        "linkedTeacherId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["uid", "role"]
+    },
+    "SchoolSettings": {
+      "title": "SchoolSettings",
+      "description": "Public school branding, schedule, and non-secret messaging/media configuration.",
+      "type": "object",
+      "properties": {
+        "nameBn": { "type": "string", "maxLength": 200 },
+        "nameEn": { "type": "string", "maxLength": 200 },
+        "eiin": { "type": "string", "maxLength": 40 },
+        "academicYear": { "type": "string", "maxLength": 20 }
+      },
+      "required": ["nameBn", "nameEn"]
+    },
+    "SchoolSummary": {
+      "title": "SchoolSummary",
+      "description": "Non-PII aggregate counts for public dashboard and portal header.",
+      "type": "object",
+      "properties": {
+        "totalStudents": { "type": "number" },
+        "totalTeachers": { "type": "number" },
+        "totalNotices": { "type": "number" },
+        "totalBanners": { "type": "number" }
+      }
+    },
+    "HomeBanner": {
+      "title": "HomeBanner",
+      "description": "Public homepage slider banner.",
+      "type": "object",
+      "properties": {
+        "titleBn": { "type": "string", "maxLength": 200 },
+        "titleEn": { "type": "string", "maxLength": 200 },
+        "imageUrl": { "type": "string", "maxLength": 1000 },
+        "order": { "type": "number" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["titleBn", "titleEn"]
+    },
+    "Notice": {
+      "title": "Notice",
+      "description": "School notice with audience visibility scoping.",
+      "type": "object",
+      "properties": {
+        "titleBn": { "type": "string", "maxLength": 240 },
+        "titleEn": { "type": "string", "maxLength": 240 },
+        "bodyBn": { "type": "string", "maxLength": 5000 },
+        "bodyEn": { "type": "string", "maxLength": 5000 },
+        "audience": { "type": "string", "enum": ["All", "Teachers", "Students", "Guardians"] },
+        "status": { "type": "string", "enum": ["Draft", "Published"] }
+      },
+      "required": ["titleBn", "audience"]
+    },
+    "StudentPublicProfile": {
+      "title": "StudentPublicProfile",
+      "description": "Non-PII public student profile summary.",
+      "type": "object",
+      "properties": {
+        "studentCode": { "type": "string", "maxLength": 64 },
+        "nameBn": { "type": "string", "maxLength": 160 },
+        "nameEn": { "type": "string", "maxLength": 160 },
+        "className": { "type": "string", "maxLength": 60 },
+        "section": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["nameBn"]
+    },
+    "TeacherPublicProfile": {
+      "title": "TeacherPublicProfile",
+      "description": "Non-PII public teacher/staff directory profile.",
+      "type": "object",
+      "properties": {
+        "teacherCode": { "type": "string", "maxLength": 64 },
+        "nameBn": { "type": "string", "maxLength": 160 },
+        "nameEn": { "type": "string", "maxLength": 160 },
+        "subject": { "type": "string", "maxLength": 120 },
+        "roleType": { "type": "string", "enum": ["teacher", "staff"] }
+      },
+      "required": ["nameBn"]
+    },
+    "StudentPrivateRecord": {
+      "title": "StudentPrivateRecord",
+      "description": "Sensitive student PII record restricted to staff, owning student, or linked parent.",
+      "type": "object",
+      "properties": {
+        "studentCode": { "type": "string", "maxLength": 64 },
+        "nameBn": { "type": "string", "maxLength": 160 },
+        "nameEn": { "type": "string", "maxLength": 160 },
+        "guardianPhone": { "type": "string", "maxLength": 40 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "parentUid": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["nameBn"]
+    },
+    "TeacherPrivateRecord": {
+      "title": "TeacherPrivateRecord",
+      "description": "Sensitive faculty/staff record restricted to head/admin or owning teacher.",
+      "type": "object",
+      "properties": {
+        "teacherCode": { "type": "string", "maxLength": 64 },
+        "nameBn": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "ownerUid": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["nameBn"]
+    },
+    "AttendanceEvent": {
+      "title": "AttendanceEvent",
+      "description": "Gate QR and manual attendance event log.",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string", "maxLength": 128 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "parentUid": { "type": "string", "maxLength": 128 },
+        "date": { "type": "string", "maxLength": 20 },
+        "eventType": { "type": "string", "enum": ["Entry", "Exit", "Present", "Absent", "Late"] }
+      },
+      "required": ["date", "eventType"]
+    },
+    "DailyEvaluation": {
+      "title": "DailyEvaluation",
+      "description": "Daily classroom evaluation and homework status.",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string", "maxLength": 128 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "parentUid": { "type": "string", "maxLength": 128 },
+        "date": { "type": "string", "maxLength": 20 },
+        "subject": { "type": "string", "maxLength": 120 }
+      },
+      "required": ["studentId", "date"]
+    },
+    "ExamMark": {
+      "title": "ExamMark",
+      "description": "Student examination mark and publication state.",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string", "maxLength": 128 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "parentUid": { "type": "string", "maxLength": 128 },
+        "published": { "type": "boolean" }
+      },
+      "required": ["studentId"]
+    },
+    "StudentFee": {
+      "title": "StudentFee",
+      "description": "Tuition and fee invoice record.",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string", "maxLength": 128 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "parentUid": { "type": "string", "maxLength": 128 },
+        "amount": { "type": "number" },
+        "status": { "type": "string", "enum": ["Paid", "Unpaid", "Partial"] }
+      },
+      "required": ["studentId"]
+    },
+    "FinanceLedgerEntry": {
+      "title": "FinanceLedgerEntry",
+      "description": "School income and expense ledger entry.",
+      "type": "object",
+      "properties": {
+        "type": { "type": "string", "enum": ["Income", "Expense"] },
+        "amount": { "type": "number" },
+        "date": { "type": "string", "maxLength": 20 }
+      },
+      "required": ["type", "amount"]
+    },
+    "LibraryBook": {
+      "title": "LibraryBook",
+      "description": "Digital library PDF book entry.",
+      "type": "object",
+      "properties": {
+        "titleBn": { "type": "string", "maxLength": 240 },
+        "titleEn": { "type": "string", "maxLength": 240 },
+        "visibility": { "type": "string", "enum": ["Public", "All", "Students", "Teachers", "Specific_Class"] },
+        "published": { "type": "boolean" }
+      },
+      "required": ["titleBn", "visibility"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Direct, group, or class broadcast conversation metadata.",
+      "type": "object",
+      "properties": {
+        "type": { "type": "string", "enum": ["direct", "group", "class_broadcast"] },
+        "title": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["type", "title"]
+    },
+    "MessengerMessage": {
+      "title": "MessengerMessage",
+      "description": "Individual text message inside a conversation.",
+      "type": "object",
+      "properties": {
+        "conversationId": { "type": "string", "maxLength": 128 },
+        "senderUid": { "type": "string", "maxLength": 128 },
+        "text": { "type": "string", "maxLength": 4000 }
+      },
+      "required": ["conversationId", "senderUid", "text"]
+    },
+    "UserNotification": {
+      "title": "UserNotification",
+      "description": "Per-user inbox alert and announcement notification.",
+      "type": "object",
+      "properties": {
+        "recipientUid": { "type": "string", "maxLength": 128 },
+        "titleBn": { "type": "string", "maxLength": 240 },
+        "read": { "type": "boolean" }
+      },
+      "required": ["recipientUid"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": { "schema": { "$ref": "#/entities/UserAccount" }, "description": "User accounts & roles" },
+    "/admins/{uid}": { "schema": { "$ref": "#/entities/UserAccount" }, "description": "Trusted admin allowlist" },
+    "/school_settings/{docId}": { "schema": { "$ref": "#/entities/SchoolSettings" }, "description": "Public school settings" },
+    "/school_summary/{docId}": { "schema": { "$ref": "#/entities/SchoolSummary" }, "description": "Public aggregate counts" },
+    "/home_banners/{bannerId}": { "schema": { "$ref": "#/entities/HomeBanner" }, "description": "Homepage banners" },
+    "/notices/{noticeId}": { "schema": { "$ref": "#/entities/Notice" }, "description": "School notices" },
+    "/student_public_profiles/{studentId}": { "schema": { "$ref": "#/entities/StudentPublicProfile" }, "description": "Public student summary" },
+    "/teacher_public_profiles/{teacherId}": { "schema": { "$ref": "#/entities/TeacherPublicProfile" }, "description": "Public teacher directory" },
+    "/students/{studentId}": { "schema": { "$ref": "#/entities/StudentPrivateRecord" }, "description": "Private student records" },
+    "/teachers/{teacherId}": { "schema": { "$ref": "#/entities/TeacherPrivateRecord" }, "description": "Private teacher records" },
+    "/attendance_events/{eventId}": { "schema": { "$ref": "#/entities/AttendanceEvent" }, "description": "Attendance events" },
+    "/daily_evaluations/{evalId}": { "schema": { "$ref": "#/entities/DailyEvaluation" }, "description": "Daily evaluations" },
+    "/exam_marks/{markId}": { "schema": { "$ref": "#/entities/ExamMark" }, "description": "Exam marks" },
+    "/student_fees/{feeId}": { "schema": { "$ref": "#/entities/StudentFee" }, "description": "Student fees" },
+    "/finance_ledger/{entryId}": { "schema": { "$ref": "#/entities/FinanceLedgerEntry" }, "description": "Finance ledger" },
+    "/library_books/{bookId}": { "schema": { "$ref": "#/entities/LibraryBook" }, "description": "Digital library books" },
+    "/qr_tokens/{tokenId}": { "schema": { "$ref": "#/entities/StudentPublicProfile" }, "description": "QR ID tokens" },
+    "/scanner_devices/{scannerId}": { "schema": { "$ref": "#/entities/StudentPublicProfile" }, "description": "Registered QR scanners" },
+    "/audit_logs/{logId}": { "schema": { "$ref": "#/entities/UserNotification" }, "description": "Security audit logs" },
+    "/deletion_history/{docId}": { "schema": { "$ref": "#/entities/UserNotification" }, "description": "Deletion audit history" },
+    "/messages/{msgId}": { "schema": { "$ref": "#/entities/MessengerMessage" }, "description": "Legacy direct school messages" },
+    "/notification_queue/{notifId}": { "schema": { "$ref": "#/entities/UserNotification" }, "description": "Legacy notification queue" },
+    "/guardian_messenger/{psid}": { "schema": { "$ref": "#/entities/UserNotification" }, "description": "Guardian Messenger PSID links" },
+    "/messenger_logs/{logId}": { "schema": { "$ref": "#/entities/UserNotification" }, "description": "Messenger delivery logs" },
+    "/messenger_settings/{docId}": { "schema": { "$ref": "#/entities/SchoolSettings" }, "description": "Messenger settings" },
+    "/conversations/{conversationId}": { "schema": { "$ref": "#/entities/Conversation" }, "description": "Central messenger conversations" },
+    "/messenger_messages/{messageId}": { "schema": { "$ref": "#/entities/MessengerMessage" }, "description": "Central messenger messages" },
+    "/group_members/{memberId}": { "schema": { "$ref": "#/entities/UserNotification" }, "description": "Group chat membership" },
+    "/class_broadcasts/{broadcastId}": { "schema": { "$ref": "#/entities/MessengerMessage" }, "description": "Class broadcast history" },
+    "/school_announcements/{announcementId}": { "schema": { "$ref": "#/entities/Notice" }, "description": "Official school announcements" },
+    "/user_notifications/{notificationId}": { "schema": { "$ref": "#/entities/UserNotification" }, "description": "Per-user inbox notifications" },
+    "/notification_preferences/{uid}": { "schema": { "$ref": "#/entities/UserNotification" }, "description": "Per-user notification preferences" },
+    "/blocked_users/{blockId}": { "schema": { "$ref": "#/entities/UserNotification" }, "description": "Per-user blocked users" },
+    "/message_mute_settings/{muteId}": { "schema": { "$ref": "#/entities/UserNotification" }, "description": "Per-user mute preferences" },
+    "/device_tokens/{tokenId}": { "schema": { "$ref": "#/entities/UserNotification" }, "description": "Device push tokens" },
+    "/message_delivery_logs/{logId}": { "schema": { "$ref": "#/entities/UserNotification" }, "description": "Central delivery logs" }
+  }
+}

@@ -228,21 +228,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          {isAdmin && students.length === 0 && schoolSummary.totalStudents === 0 && (
-            <button
-              type="button"
-              disabled={seeding || isOffline}
-              onClick={onSeedDemo}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-emerald-700 text-emerald-900 dark:text-emerald-300 text-xs font-semibold hover:bg-emerald-50 dark:hover:bg-emerald-950/50 disabled:opacity-50 transition-colors whitespace-nowrap"
-            >
-              <Database className="w-4 h-4" />
-              {seeding
-                ? lang === 'bn'
-                  ? 'লোড হচ্ছে...'
-                  : 'Loading Demo Data...'
-                : t('seedDemoBtn')}
-            </button>
-          )}
 
           <button
             type="button"

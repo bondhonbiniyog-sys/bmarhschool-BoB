@@ -28,14 +28,14 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import { doc, getDoc, localDb as db, setDoc } from '../lib/localStore';
+import { db, doc, getDoc, setDoc } from '../lib/firebase';
 import {
   markMessengerRead,
   sendCentralMessage,
   toggleBlockUser,
   updateMuteSetting,
   updateNotificationPrefs,
-} from '../lib/localMessenger';
+} from '../lib/firestoreMessenger';
 import {
   canInitiatePersonalChat,
   canSendClassBroadcast,

@@ -11,7 +11,7 @@ import {
   EyeOff,
 } from 'lucide-react';
 import QRCode from 'qrcode';
-import { createLocalUserAccount, doc, handleStoreError, localDb as db, OperationType, serverTimestamp, writeBatch } from '../../lib/localStore';
+import { createFirebaseUserAccount, db, doc, handleFirestoreError as handleStoreError, OperationType, serverTimestamp, writeBatch } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
 import { hasPermission } from '../../lib/permissions';
 import { getSchoolClassOptions } from '../../lib/schoolTemplates';
@@ -530,11 +530,10 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
 
       if (trimmedPortalUserId && trimmedPassword.length >= 6) {
         try {
-          const createdStudentAuth = await createLocalUserAccount(
+          const createdStudentAuth = await createFirebaseUserAccount(
             trimmedPortalUserId,
             trimmedPassword,
-            form.nameBn.trim() || form.nameEn.trim(),
-            'student'
+            form.nameBn.trim() || form.nameEn.trim()
           );
           privatePayload.ownerUid = createdStudentAuth.uid;
           if (qrTokenPayload) {
@@ -551,7 +550,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
           setFormError(
             authErr instanceof Error
               ? authErr.message
-              : 'Failed to create local account for student.'
+              : 'Failed to create Firebase Auth account for student.'
           );
           setSaving(false);
           return;
@@ -560,11 +559,10 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
 
       if (trimmedParentId && trimmedParentPass.length >= 6) {
         try {
-          const createdParentAuth = await createLocalUserAccount(
+          const createdParentAuth = await createFirebaseUserAccount(
             trimmedParentId,
             trimmedParentPass,
-            form.guardianName.trim() || `${form.nameBn.trim()} অভিভাবক`,
-            'parent'
+            form.guardianName.trim() || `${form.nameBn.trim()} অভিভাবক`
           );
           privatePayload.parentUid = createdParentAuth.uid;
           pendingUserDocs.push({
@@ -578,7 +576,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
           setFormError(
             authErr instanceof Error
               ? authErr.message
-              : 'Failed to create local account for guardian.'
+              : 'Failed to create Firebase Auth account for guardian.'
           );
           setSaving(false);
           return;

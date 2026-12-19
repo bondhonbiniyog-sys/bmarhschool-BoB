@@ -8,6 +8,19 @@ import {VitePWA} from 'vite-plugin-pwa';
 export default defineConfig(({mode}) => {
   const env = loadEnv(mode, process.cwd(), '');
 
+  const envFirebaseConfig = {
+    apiKey: env.VITE_FIREBASE_API_KEY?.trim() || '',
+    authDomain: env.VITE_FIREBASE_AUTH_DOMAIN?.trim() || '',
+    projectId: env.VITE_FIREBASE_PROJECT_ID?.trim() || '',
+    storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET?.trim() || '',
+    messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID?.trim() || '',
+    appId: env.VITE_FIREBASE_APP_ID?.trim() || '',
+    measurementId: env.VITE_FIREBASE_MEASUREMENT_ID?.trim() || '',
+    firestoreDatabaseId: env.VITE_FIREBASE_DATABASE_ID?.trim() || '(default)',
+  };
+
+  const envSuperAdminEmail = env.VITE_SUPER_ADMIN_EMAIL?.trim() || '';
+
   const envCloudinaryPublic = {
     cloudName:
       env.VITE_CLOUDINARY_CLOUD_NAME?.trim() || env.CLOUDINARY_CLOUD_NAME?.trim() || '',
@@ -17,6 +30,8 @@ export default defineConfig(({mode}) => {
 
   return {
     define: {
+      __ENV_FIREBASE_CONFIG__: JSON.stringify(envFirebaseConfig),
+      __ENV_SUPER_ADMIN_EMAIL__: JSON.stringify(envSuperAdminEmail),
       __ENV_CLOUDINARY_PUBLIC__: JSON.stringify(envCloudinaryPublic),
     },
     plugins: [

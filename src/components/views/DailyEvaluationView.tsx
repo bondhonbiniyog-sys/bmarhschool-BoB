@@ -10,7 +10,7 @@ import {
   X,
   Check,
 } from 'lucide-react';
-import { doc, getDoc, localAuth as auth, localDb as db, serverTimestamp, updateDoc, writeBatch } from '../../lib/localStore';
+import { auth, db, doc, getDoc, serverTimestamp, updateDoc, writeBatch } from '../../lib/firebase';
 import { enqueueOfflineOperation } from '../../lib/offlineSync';
 import {
   formatMessageTemplate,

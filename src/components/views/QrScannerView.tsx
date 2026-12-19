@@ -17,7 +17,7 @@ import {
   Usb,
   Check,
 } from 'lucide-react';
-import { doc, handleStoreError, localDb as db, OperationType, serverTimestamp, updateDoc, writeBatch } from '../../lib/localStore';
+import { db, doc, handleFirestoreError as handleStoreError, OperationType, serverTimestamp, updateDoc, writeBatch } from '../../lib/firebase';
 import { enqueueOperation } from '../../lib/offlineSync';
 import { hasPermission } from '../../lib/permissions';
 import {
@@ -25,7 +25,7 @@ import {
   getSchoolClassOptions,
   isAnyChannelTemplateEnabled,
 } from '../../lib/schoolTemplates';
-import { recordGateScanAlert } from '../../lib/localMessenger';
+import { recordGateScanAlert } from '../../lib/firestoreMessenger';
 import {
   buildInitialQueueState,
   dispatchMultiChannelNotification,

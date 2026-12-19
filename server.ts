@@ -40,9 +40,16 @@ async function startServer() {
       'VITE_CLOUDINARY_UPLOAD_PRESET',
       'CLOUDINARY_UPLOAD_PRESET'
     );
+    const firebaseConfigured = Boolean(
+      readEnvStr('VITE_FIREBASE_API_KEY') &&
+        readEnvStr('VITE_FIREBASE_AUTH_DOMAIN') &&
+        readEnvStr('VITE_FIREBASE_PROJECT_ID') &&
+        readEnvStr('VITE_FIREBASE_APP_ID')
+    );
     res.json({
       ok: true,
-      mode: 'local-in-memory',
+      mode: 'firebase',
+      firebaseConfigured,
       cloudinaryConfigured: Boolean(publicCloudName && publicUploadPreset),
       publicCloudName,
       publicUploadPreset,

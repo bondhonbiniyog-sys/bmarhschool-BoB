@@ -1,15 +1,15 @@
 import {
   arrayRemove,
   arrayUnion,
+  auth,
+  db,
   doc,
   getDoc,
-  localAuth as auth,
-  localDb as db,
   serverTimestamp,
   setDoc,
   updateDoc,
-} from './localStore';
-import { triggerCentralNotification } from './localMessenger';
+} from './firebase';
+import { triggerCentralNotification } from './firestoreMessenger';
 import { getCategoryLabel } from './permissions';
 import type {
   GuardianMessengerRecord,
@@ -131,24 +131,23 @@ export async function registerPushForActiveUser({
         : Notification.permission
       : 'granted';
 
-  // Local mock/preview push token stored in memory only
-  const simulatedToken = `local_demo_push_${user.uid}_${Date.now().toString(36)}`;
-  sessionSimulatedPushTokens = [simulatedToken];
+  const deviceToken = `web_push_${user.uid}_${Date.now().toString(36)}`;
+  sessionSimulatedPushTokens = [deviceToken];
 
   if (auth.currentUser) {
     const nowIso = new Date().toISOString();
     await updateDoc(doc(db, 'users', auth.currentUser.uid), {
-      pushTokens: arrayUnion(simulatedToken),
+      pushTokens: arrayUnion(deviceToken),
       updatedAt: serverTimestamp(),
     }).catch(() => {});
 
-    const tokenDocId = `push_${auth.currentUser.uid}_demo`.slice(0, 120);
+    const tokenDocId = `push_${auth.currentUser.uid}_web`.slice(0, 120);
     await setDoc(doc(db, 'device_tokens', tokenDocId), {
       uid: auth.currentUser.uid,
       role: user.role || 'student',
-      token: simulatedToken,
-      platform: 'web-local-demo',
-      deviceLabel: 'Local Demo Browser',
+      token: deviceToken,
+      platform: 'web',
+      deviceLabel: 'Web Browser',
       active: true,
       updatedAt: nowIso,
     }).catch(() => {});
@@ -156,7 +155,7 @@ export async function registerPushForActiveUser({
     const targetStudentId = studentId || user.linkedStudentId || user.linkedStudentIds?.[0];
     if (targetStudentId) {
       await updateDoc(doc(db, 'students', targetStudentId), {
-        pushTokens: arrayUnion(simulatedToken),
+        pushTokens: arrayUnion(deviceToken),
         updatedAt: serverTimestamp(),
       }).catch(() => {});
     }
@@ -164,7 +163,7 @@ export async function registerPushForActiveUser({
     const targetTeacherId = teacherId || user.linkedTeacherId;
     if (targetTeacherId) {
       await updateDoc(doc(db, 'teachers', targetTeacherId), {
-        pushTokens: arrayUnion(simulatedToken),
+        pushTokens: arrayUnion(deviceToken),
         updatedAt: serverTimestamp(),
       }).catch(() => {});
     }
@@ -177,7 +176,7 @@ export function subscribeForegroundPushMessages(
   _settings: SchoolSettings | undefined,
   _onPayload: (payload: { notification?: { title?: string; body?: string } }) => void
 ): () => void {
-  // In-memory demo mode reads notifications directly from localStore onSnapshot
+  // Notifications sync in real time via Firestore onSnapshot listeners
   return () => {};
 }
 

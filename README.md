@@ -1,34 +1,16 @@
-# School Management System (Bilingual BN / EN)
+# School Management System (Firebase + Cloudflare Pages)
 
-A single-school management web application built with React, Vite, TypeScript, and Tailwind CSS. It runs purely in browser memory using pre-seeded demo data and local username/password authentication (changes reset on page refresh).
+Bilingual (Bangla & English) Single-School Management System powered by React, Vite, Tailwind CSS, **Firebase Authentication** (Google + Email/Password), and **Cloud Firestore**.
 
-## Features
+## Quick Setup (Manual Firebase)
 
-- Public School Portal (hero banners, notices, teacher & staff directory, public digital library)
-- Role-based Workspace (Super Admin, School Admin, Head Teacher, Teacher, Staff, Accountant, Receptionist, Student, Parent, Scanner)
-- Local username & password login (no external authentication service required; demo password: `123456`)
-- QR Code Attendance Scanner with offline queue support
-- Daily Subject Evaluation, Exams & Marksheets, Student Fees & Cashbook Ledger
-- In-app Central Messenger and simulated push notification alerts
-- Optional Cloudinary unsigned image/PDF upload (defaults to local preview Data-URLs / Object-URLs)
-- JSON/ZIP Backup Export & Restore
+1. Copy `.env.example` to `.env.local` and fill in your Firebase Web App values (`VITE_FIREBASE_*`).
+2. Follow `CLOUDFLARE_DEPLOY.md` to:
+   - Create your Firebase project & Firestore database `(default)`
+   - Paste and publish `firestore.rules`
+   - Enable **Google** and **Email/Password** in Firebase Auth
+   - Add your Cloudflare Pages domain (`*.pages.dev`) to Authorized domains
+   - Configure `VITE_FIREBASE_*` environment variables on Cloudflare Pages
+3. Run `npm run build` for production builds (`dist/`).
 
-## Demo Accounts (Password: `123456`)
-
-- `superadmin` — Super Admin
-- `schooladmin` — School Admin
-- `headteacher` — Head Teacher
-- `teacher1` — Teacher
-- `staff1` — Staff
-- `accountant1` — Accountant
-- `receptionist1` — Receptionist
-- `student1` — Student
-- `parent1` — Guardian / Parent
-- `scanner1` — QR Scanner Device
-
-## Hosting (Static Cloudflare Pages)
-
-See [CLOUDFLARE_DEPLOY.md](./CLOUDFLARE_DEPLOY.md) for deployment instructions.
-
-- **Build command:** `npm run build`
-- **Build output directory:** `dist`
+No demo login buttons or pre-seeded mock records are included; the portal starts cleanly with real Firestore data.

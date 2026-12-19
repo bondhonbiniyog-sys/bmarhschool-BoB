@@ -1,18 +1,18 @@
 import {
   collection,
+  db,
   deleteDoc,
   doc,
   getDoc,
   getDocs,
   limit,
-  localDb as db,
   orderBy,
   query,
   setDoc,
   updateDoc,
   where,
   writeBatch,
-} from './localStore';
+} from './firebase';
 import {
   canCreateGroupChat,
   canInitiatePersonalChat,

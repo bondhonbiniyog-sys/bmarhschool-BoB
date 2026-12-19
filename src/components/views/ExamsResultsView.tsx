@@ -10,7 +10,7 @@ import {
   Award,
   Search,
 } from 'lucide-react';
-import { deleteDoc, doc, getDoc, handleStoreError, localAuth as auth, localDb as db, OperationType, serverTimestamp, updateDoc, writeBatch } from '../../lib/localStore';
+import { auth, db, deleteDoc, doc, getDoc, handleFirestoreError as handleStoreError, OperationType, serverTimestamp, updateDoc, writeBatch } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
 import {
   formatMessageTemplate,

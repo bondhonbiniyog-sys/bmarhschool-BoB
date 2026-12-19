@@ -14,46 +14,44 @@ import {
   markMessengerRead,
   recordGateScanAlert,
   sendCentralMessage,
-} from './lib/localMessenger';
+} from './lib/firestoreMessenger';
 import { playMessengerSound, shouldPlaySoundForEvent, unlockMessengerAudio } from './lib/messengerSound';
 import {
   arrayUnion,
   collection,
+  db,
   doc,
   documentId,
+  FIREBASE_SUPER_ADMIN_EMAIL,
   getDoc,
-  handleStoreError,
+  handleFirestoreError as handleStoreError,
+  isFirebaseConfigured,
   limit,
-  localDb as db,
+  missingFirebaseEnvVars,
   onSnapshot,
   OperationType,
   orderBy,
   query,
-  resetAllLocalData,
+  sendPasswordResetForIdentifier,
   serverTimestamp,
   setDoc,
-  signInWithLocalPassword,
-  signOutLocalAuth,
-  subscribeLocalAuth,
+  signInWithEmailOrId,
+  signInWithGooglePopup,
+  signOutFirebase,
+  subscribeFirebaseAuth,
   updateDoc,
   where,
   writeBatch,
-  type LocalAuthUser,
-  type LocalQuery as Query,
-} from './lib/localStore';
+  type FirebaseUser,
+  type Query,
+} from './lib/firebase';
 import {
   resolveEffectiveCloudinaryConfig,
   uploadPdfToCloudinary,
   uploadToCloudinary,
   type CloudinaryFolder,
 } from './lib/cloudinary';
-import {
-  DEFAULT_DEMO_BANNERS,
-  DEFAULT_DEMO_NOTICES,
-  DEFAULT_DEMO_STUDENTS_PUBLIC,
-  DEFAULT_DEMO_TEACHERS_PUBLIC,
-  DEFAULT_SCHOOL_SETTINGS,
-} from './lib/defaultSchoolData';
+import { DEFAULT_SCHOOL_SETTINGS } from './lib/defaultSchoolData';
 import {
   clearSyncedOperations,
   clearSyncedUploads,
@@ -170,18 +168,14 @@ function SchoolAppContent() {
   const [authBannerMsg, setAuthBannerMsg] = useState<string | null>(null);
 
   const [authReady, setAuthReady] = useState(false);
-  const [authUser, setAuthUser] = useState<LocalAuthUser | null>(null);
+  const [authUser, setAuthUser] = useState<FirebaseUser | null>(null);
   const [userAccount, setUserAccount] = useState<UserAccount | null>(null);
 
   const [settings, setSettings] = useState<SchoolSettings>(DEFAULT_SCHOOL_SETTINGS);
-  const [banners, setBanners] = useState<HomeBanner[]>(DEFAULT_DEMO_BANNERS);
-  const [notices, setNotices] = useState<Notice[]>(DEFAULT_DEMO_NOTICES);
-  const [studentsPublic, setStudentsPublic] = useState<StudentPublicProfile[]>(
-    DEFAULT_DEMO_STUDENTS_PUBLIC
-  );
-  const [teachersPublic, setTeachersPublic] = useState<TeacherPublicProfile[]>(
-    DEFAULT_DEMO_TEACHERS_PUBLIC
-  );
+  const [banners, setBanners] = useState<HomeBanner[]>([]);
+  const [notices, setNotices] = useState<Notice[]>([]);
+  const [studentsPublic, setStudentsPublic] = useState<StudentPublicProfile[]>([]);
+  const [teachersPublic, setTeachersPublic] = useState<TeacherPublicProfile[]>([]);
   const [schoolSummaryDoc, setSchoolSummaryDoc] = useState<SchoolSummary | null>(null);
 
   // Authenticated collections
@@ -890,11 +884,11 @@ function SchoolAppContent() {
     }
   }, [isOffline, activeUser, handleSyncNow]);
 
-  // Local in-memory auth listener & profile bootstrap
+  // Firebase auth listener & verified profile bootstrap
   useEffect(() => {
-    const unsub = subscribeLocalAuth(async (localUser) => {
-      setAuthUser(localUser);
-      if (!localUser) {
+    const unsub = subscribeFirebaseAuth(async (fbUser) => {
+      setAuthUser(fbUser);
+      if (!fbUser) {
         lastAuthUidRef.current = null;
         primarySuperAdminRef.current = false;
         setUserAccount(null);
@@ -904,16 +898,24 @@ function SchoolAppContent() {
       }
 
       try {
-        const userRef = doc(db, 'users', localUser.uid);
+        const userRef = doc(db, 'users', fbUser.uid);
         const nowIso = new Date().toISOString();
+        const fbEmail = String(fbUser.email || '').trim().toLowerCase();
+        const isBootstrappedSuperAdmin = Boolean(
+          fbUser.emailVerified && fbEmail && fbEmail === FIREBASE_SUPER_ADMIN_EMAIL
+        );
         const snap = await getDoc(userRef).catch(() => null);
         const snapData = snap?.exists() ? (snap.data() as unknown as UserAccount) : null;
-        const isPrimarySuperAdmin = Boolean(snapData?.isPrimarySuperAdmin || snapData?.role === 'super_admin');
+        const isPrimarySuperAdmin = Boolean(
+          isBootstrappedSuperAdmin ||
+            snapData?.isPrimarySuperAdmin ||
+            snapData?.role === 'super_admin'
+        );
         primarySuperAdminRef.current = isPrimarySuperAdmin;
 
         if (snapData) {
           if (!isPrimarySuperAdmin && snapData.accountStatus === 'disabled') {
-            await signOutLocalAuth().catch(() => {});
+            await signOutFirebase().catch(() => {});
             setUserAccount(null);
             setMode('public');
             setAuthBannerMsg(
@@ -923,30 +925,34 @@ function SchoolAppContent() {
           }
           const account: UserAccount = {
             ...snapData,
-            uid: localUser.uid,
+            uid: fbUser.uid,
+            role: isBootstrappedSuperAdmin ? 'super_admin' : snapData.role || 'student',
+            isPrimarySuperAdmin: isPrimarySuperAdmin,
+            emailVerified: fbUser.emailVerified,
             lastLoginAt: nowIso,
           };
           await updateDoc(userRef, {
             lastLoginAt: nowIso,
+            emailVerified: fbUser.emailVerified,
             updatedAt: serverTimestamp(),
           }).catch(() => {});
           setUserAccount(account);
-          if (lastAuthUidRef.current !== localUser.uid) {
-            lastAuthUidRef.current = localUser.uid;
+          if (lastAuthUidRef.current !== fbUser.uid) {
+            lastAuthUidRef.current = fbUser.uid;
             setActiveTab(getDefaultTabForUser(account, settingsRef.current));
           }
         } else {
           const newAccount: UserAccount = {
-            uid: localUser.uid,
-            displayName: localUser.displayName || localUser.email || 'School User',
-            email: localUser.email || '',
-            userId: localUser.userId || localUser.uid,
-            role: 'student',
-            assignmentStatus: 'pending',
-            isPrimarySuperAdmin: false,
+            uid: fbUser.uid,
+            displayName: fbUser.displayName || fbUser.email || 'School User',
+            email: fbUser.email || '',
+            userId: fbUser.email ? fbUser.email.split('@')[0] : fbUser.uid,
+            role: isBootstrappedSuperAdmin ? 'super_admin' : 'student',
+            assignmentStatus: isBootstrappedSuperAdmin ? 'assigned' : 'pending',
+            isPrimarySuperAdmin: isBootstrappedSuperAdmin,
             accountStatus: 'active',
-            emailVerified: true,
-            providerId: 'local_password',
+            emailVerified: fbUser.emailVerified,
+            providerId: fbUser.providerData?.[0]?.providerId || 'password',
             lastLoginAt: nowIso,
           };
           await setDoc(userRef, {
@@ -955,8 +961,8 @@ function SchoolAppContent() {
             updatedAt: serverTimestamp(),
           }).catch(() => {});
           setUserAccount(newAccount);
-          if (lastAuthUidRef.current !== localUser.uid) {
-            lastAuthUidRef.current = localUser.uid;
+          if (lastAuthUidRef.current !== fbUser.uid) {
+            lastAuthUidRef.current = fbUser.uid;
             setActiveTab(getDefaultTabForUser(newAccount, settingsRef.current));
           }
         }
@@ -980,7 +986,7 @@ function SchoolAppContent() {
         const effectivePrimary = Boolean(primarySuperAdminRef.current || snapData.isPrimarySuperAdmin);
 
         if (!effectivePrimary && snapData.accountStatus === 'disabled') {
-          void signOutLocalAuth().catch(() => {});
+          void signOutFirebase().catch(() => {});
           setUserAccount(null);
           setMode('public');
           setAuthBannerMsg(
@@ -1650,13 +1656,40 @@ function SchoolAppContent() {
     schoolSummaryDoc,
   ]);
 
+  const handleGoogleLogin = async (): Promise<string | null> => {
+    try {
+      setAuthBannerMsg(null);
+      await signInWithGooglePopup();
+      setMode('workspace');
+      return null;
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        return lang === 'bn' ? 'Google লগইন বাতিল করা হয়েছে।' : 'Google sign-in was cancelled.';
+      }
+      if (code === 'auth/unauthorized-domain') {
+        return lang === 'bn'
+          ? 'এই ডোমেইনটি Firebase Authentication → Authorized domains-এ যুক্ত করা হয়নি।'
+          : 'This domain is not listed in Firebase Authentication → Authorized domains.';
+      }
+      if (code === 'auth/operation-not-allowed') {
+        return lang === 'bn'
+          ? 'Firebase Console থেকে Google Sign-In প্রোভাইডার চালু করুন।'
+          : 'Please enable the Google Sign-In provider in Firebase Console.';
+      }
+      return lang === 'bn'
+        ? 'Google দিয়ে লগইন করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।'
+        : 'Unable to sign in with Google. Please try again.';
+    }
+  };
+
   const handleCredentialLogin = async (
     identifier: string,
     password: string
   ): Promise<string | null> => {
     try {
       setAuthBannerMsg(null);
-      await signInWithLocalPassword(identifier, password);
+      await signInWithEmailOrId(identifier, password);
       setMode('workspace');
       return null;
     } catch (err) {
@@ -1666,9 +1699,44 @@ function SchoolAppContent() {
           ? 'এই অ্যাকাউন্টটি সাময়িকভাবে বন্ধ রয়েছে।'
           : 'This account has been disabled.';
       }
+      if (code === 'auth/operation-not-allowed') {
+        return lang === 'bn'
+          ? 'Firebase Console থেকে Email/Password লগইন চালু করুন।'
+          : 'Please enable Email/Password sign-in in Firebase Console.';
+      }
+      if (code === 'auth/too-many-requests') {
+        return lang === 'bn'
+          ? 'অনেকবার ভুল চেষ্টা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।'
+          : 'Too many failed attempts. Please try again later.';
+      }
       return lang === 'bn'
-        ? 'ইউজারনেম বা পাসওয়ার্ড সঠিক নয়। (ডেমো পাসওয়ার্ড: 123456)'
-        : 'Invalid username or password. (Demo password: 123456)';
+        ? 'ইমেইল / User ID অথবা পাসওয়ার্ড সঠিক নয়।'
+        : 'Invalid Email / User ID or password.';
+    }
+  };
+
+  const handlePasswordReset = async (
+    identifier: string
+  ): Promise<{ ok: boolean; message: string }> => {
+    try {
+      const email = await sendPasswordResetForIdentifier(identifier);
+      return {
+        ok: true,
+        message:
+          lang === 'bn'
+            ? `${email} ঠিকানায় পাসওয়ার্ড রিসেট লিংক পাঠানো হয়েছে।`
+            : `Password reset link sent to ${email}.`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        message:
+          err instanceof Error
+            ? err.message
+            : lang === 'bn'
+              ? 'পাসওয়ার্ড রিসেট লিংক পাঠানো যায়নি।'
+              : 'Could not send password reset email.',
+      };
     }
   };
 
@@ -1684,18 +1752,12 @@ function SchoolAppContent() {
     setGuardianMessengerRecords([]);
     setMessengerLogs([]);
     setMessengerSettings(null);
-    await signOutLocalAuth();
+    await signOutFirebase();
     setMode('public');
   };
 
   const handleSeedDemo = async () => {
-    if (!userAccount) return;
-    setSeeding(true);
-    try {
-      resetAllLocalData();
-    } finally {
-      setSeeding(false);
-    }
+    setSeeding(false);
   };
 
   const handleStartDailyEval = (
@@ -1866,7 +1928,9 @@ function SchoolAppContent() {
           publicBooks={publicLibraryBooks}
           user={activeUser}
           isOffline={isOffline}
+          onGoogleLogin={handleGoogleLogin}
           onCredentialLogin={handleCredentialLogin}
+          onPasswordReset={handlePasswordReset}
           onOpenPortal={() => setMode('workspace')}
           messengerUnreadCount={messengerUnreadCount}
           onOpenMessenger={() => {
@@ -2314,7 +2378,47 @@ function SchoolAppContent() {
   );
 }
 
+function ManualFirebaseSetupNotice() {
+  return (
+    <div className="min-h-screen bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-slate-100 flex items-center justify-center p-6">
+      <div className="max-w-xl w-full rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 sm:p-8 space-y-5 shadow-sm">
+        <div className="space-y-1.5">
+          <h1 className="text-xl font-bold text-emerald-950 dark:text-white">
+            ম্যানুয়াল Firebase সেটআপ প্রয়োজন
+          </h1>
+          <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+            আপনার নিজস্ব Firebase প্রজেক্ট সংযোগ করতে নিচের Environment Variables-গুলো Cloudflare Pages (অথবা লোকাল <code className="font-mono text-xs px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800">.env.local</code> ফাইল)-এ যুক্ত করে পুনরায় বিল্ড/ডিপ্লয় করুন।
+          </p>
+        </div>
+
+        <div className="rounded-xl bg-slate-950 text-slate-100 p-4 font-mono text-xs space-y-1 overflow-x-auto">
+          {missingFirebaseEnvVars.map((name) => (
+            <div key={name}>{name}=...</div>
+          ))}
+          <div className="text-slate-400">VITE_FIREBASE_STORAGE_BUCKET=...</div>
+          <div className="text-slate-400">VITE_FIREBASE_MESSAGING_SENDER_ID=...</div>
+          <div className="text-slate-400">VITE_FIREBASE_DATABASE_ID=(default)</div>
+          <div className="text-slate-400">
+            VITE_SUPER_ADMIN_EMAIL={FIREBASE_SUPER_ADMIN_EMAIL}
+          </div>
+        </div>
+
+        <ol className="text-xs text-slate-600 dark:text-slate-300 space-y-1.5 list-decimal list-inside leading-relaxed">
+          <li>Firebase Console-এ নতুন প্রজেক্ট তৈরি করে Web App যুক্ত করুন ও Firestore Database চালু করুন।</li>
+          <li>Authentication → Sign-in method থেকে <strong>Google</strong> এবং <strong>Email/Password</strong> চালু করুন।</li>
+          <li>Authentication → Settings → Authorized domains-এ আপনার Cloudflare (<code className="font-mono">*.pages.dev</code>) ডোমেইন যোগ করুন।</li>
+          <li>রিপোজিটরির <code className="font-mono">firestore.rules</code> ফাইলটি Firestore Rules-এ পেস্ট করে Publish করুন।</li>
+          <li>Cloudflare Pages → Environment variables-এ উপরের মানগুলো বসিয়ে Deploy করুন।</li>
+        </ol>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
+  if (!isFirebaseConfigured) {
+    return <ManualFirebaseSetupNotice />;
+  }
   return (
     <ErrorBoundary>
       <SchoolAppContent />

@@ -33,25 +33,27 @@ import {
   UserX,
 } from 'lucide-react';
 import {
+  auth as firebaseAuth,
   collection,
-  createLocalUserAccount,
+  createFirebaseUserAccount,
+  db,
   deleteDoc,
-  DEMO_LOGIN_ACCOUNTS,
   doc,
+  FIREBASE_SUPER_ADMIN_EMAIL,
+  firebaseConfig,
   getDoc,
   getDocs,
-  handleStoreError,
+  handleFirestoreError as handleStoreError,
+  isFirebaseConfigured,
   limit,
-  localAuth,
-  localDb as db,
-  normalizeLocalUsername,
+  missingFirebaseEnvVars,
+  normalizePortalIdentifier,
   OperationType,
   query,
-  resetAllLocalData,
+  reauthenticateCurrentUser,
   serverTimestamp,
-  verifyCurrentLocalPassword,
   writeBatch,
-} from '../../lib/localStore';
+} from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
 import {
   getCategoryLabel,
@@ -221,7 +223,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
   } | null>(null);
 
   const [subTab, setSubTab] = useState<
-    'general' | 'integrations' | 'demoMode' | 'messageQueue' | 'messenger' | 'centralMessenger' | 'roles' | 'audit'
+    'general' | 'integrations' | 'firebaseStatus' | 'messageQueue' | 'messenger' | 'centralMessenger' | 'roles' | 'audit'
   >('general');
   const [form, setForm] = useState<SchoolSettings>({
     ...settings,
@@ -665,7 +667,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     setSaving(true);
     setStatusMessage(null);
     try {
-      await verifyCurrentLocalPassword(reauthPass);
+      await reauthenticateCurrentUser(reauthPass);
       const cleanCloudName = integForm.cloudinaryCloudName.trim();
       const cleanPreset = integForm.cloudinaryUploadPreset.trim();
       const baseSettings = buildSettingsPayload();
@@ -1488,7 +1490,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
 
   const handleCreateLocalUser = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canMutateUsers || !localAuth.currentUser) return;
+    if (!canMutateUsers || !firebaseAuth?.currentUser) return;
 
     const cleanId = fbNewIdentifier.trim();
     const cleanName = fbNewName.trim().slice(0, 160);
@@ -1525,7 +1527,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
       return;
     }
 
-    const normalizedNewEmail = normalizeLocalUsername(cleanId).toLowerCase();
+    const normalizedNewEmail = normalizePortalIdentifier(cleanId).toLowerCase();
     const duplicateLocal = [...usersList, ...syncedUsers].some(
       (u) => String(u.email || '').trim().toLowerCase() === normalizedNewEmail
     );
@@ -1544,7 +1546,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     setFbUserFeedback(null);
     try {
       const displayName = cleanName || cleanId.split('@')[0] || 'School User';
-      const created = await createLocalUserAccount(cleanId, fbNewPassword, displayName);
+      const created = await createFirebaseUserAccount(cleanId, fbNewPassword, displayName);
 
       const batch = writeBatch(db);
       const now = serverTimestamp();
@@ -1819,7 +1821,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
       else if (nextMessengerStatus === 'Pending' || nextPushStatus === 'Pending') nextStatus = 'Pending';
       else if (nextMessengerStatus === 'Failed' || nextPushStatus === 'Failed') nextStatus = 'Failed';
 
-      if (localAuth.currentUser) {
+      if (firebaseAuth?.currentUser) {
         const batch = writeBatch(db);
         batch.update(doc(db, 'notification_queue', item.id), {
           status: nextStatus,
@@ -1844,8 +1846,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         </h1>
         <p className="text-sm text-slate-500 dark:text-slate-400">
           {lang === 'bn'
-            ? 'স্কুল প্রোফাইল, মিডিয়া ও পুশ সেটিংস, লোকাল ডেমো মোড, রোল ও অডিট লগ'
-            : 'School profile, media & push settings, local demo mode, RBAC roles, and audit logs.'}
+            ? 'স্কুল প্রোফাইল, মিডিয়া ও পুশ সেটিংস, Firebase সংযোগ, রোল ও অডিট লগ'
+            : 'School profile, media & push settings, Firebase connection, RBAC roles, and audit logs.'}
         </p>
       </div>
 
@@ -1859,8 +1861,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
               canManageSystem,
             ],
             [
-              'demoMode',
-              lang === 'bn' ? 'ডেমো মোড ও ডেটা' : 'Demo Mode & Data',
+              'firebaseStatus',
+              lang === 'bn' ? 'Firebase ও Cloudflare' : 'Firebase & Cloudflare',
               canManageSystem,
             ],
             ['messageQueue', lang === 'bn' ? 'মেসেজ কিউ' : 'Message Queue', canManageSettings],
@@ -3176,79 +3178,86 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         </form>
       )}
 
-      {subTab === 'demoMode' && canManageSystem && (
+      {subTab === 'firebaseStatus' && canManageSystem && (
         <div className="space-y-6">
           <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-5 text-xs">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-4">
-              <div className="space-y-1">
-                <h2 className="text-sm font-bold text-slate-950 dark:text-white flex items-center gap-2">
-                  <Database className="w-4 h-4 text-emerald-800 dark:text-emerald-400" />
-                  <span>
-                    {lang === 'bn'
-                      ? 'লোকাল ইন-মেমোরি ডেমো মোড'
-                      : 'Local In-Memory Demo Mode'}
-                  </span>
-                </h2>
-                <p className="text-slate-500 dark:text-slate-400">
-                  {lang === 'bn'
-                    ? 'এই অ্যাপটি সম্পূর্ণ লোকাল মেমোরিতে চলে। কোনো বাহ্যিক ডেটাবেস সংযোগ নেই এবং পেজ রিফ্রেশ করলে সকল পরিবর্তন প্রাথমিক ডেমো ডেটায় ফিরে যাবে।'
-                    : 'This app runs purely in browser memory with mock data. No external database is connected, and refreshing the page resets all changes to initial demo data.'}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  resetAllLocalData();
-                  setDemoResetDone(true);
-                  window.setTimeout(() => setDemoResetDone(false), 3000);
-                }}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-900 hover:bg-emerald-800 text-white font-medium shrink-0"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
+            <div className="space-y-1 border-b border-slate-200 dark:border-slate-800 pb-4">
+              <h2 className="text-sm font-bold text-slate-950 dark:text-white flex items-center gap-2">
+                <Database className="w-4 h-4 text-emerald-800 dark:text-emerald-400" />
                 <span>
-                  {demoResetDone
-                    ? lang === 'bn'
-                      ? 'ডেমো ডেটা রিসেট হয়েছে'
-                      : 'Demo Data Reset'
-                    : lang === 'bn'
-                      ? 'ডেমো ডেটা রিসেট করুন'
-                      : 'Reset Demo Data'}
+                  {lang === 'bn'
+                    ? 'Firebase ও Cloudflare Pages সংযোগ তথ্য'
+                    : 'Firebase & Cloudflare Pages Connection'}
                 </span>
-              </button>
+              </h2>
+              <p className="text-slate-500 dark:text-slate-400">
+                {lang === 'bn'
+                  ? 'এই অ্যাপটি Environment Variables (VITE_FIREBASE_*) ব্যবহার করে সরাসরি আপনার নিজস্ব Firebase প্রজেক্টে সংযুক্ত হয়। কোনো গোপন চাবি বা ডেমো অ্যাকাউন্ট এখানে রাখা হয়নি।'
+                  : 'This app connects directly to your Firebase project via Environment Variables (VITE_FIREBASE_*). No secrets or demo accounts are bundled.'}
+              </p>
             </div>
 
-            <div className="space-y-2.5">
-              <h3 className="font-bold text-slate-900 dark:text-slate-100">
-                {lang === 'bn'
-                  ? 'প্রি-সিডেড ডেমো লগইন অ্যাকাউন্ট (পাসওয়ার্ড: 123456)'
-                  : 'Pre-seeded Demo Login Accounts (Password: 123456)'}
-              </h3>
-              <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl">
-                <table className="w-full min-w-[520px] text-left">
-                  <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
-                    <tr>
-                      <th className="py-2.5 px-4 font-medium">{lang === 'bn' ? 'রোল' : 'Role'}</th>
-                      <th className="py-2.5 px-4 font-medium">{lang === 'bn' ? 'ইউজারনেম' : 'Username'}</th>
-                      <th className="py-2.5 px-4 font-medium">{lang === 'bn' ? 'পাসওয়ার্ড' : 'Password'}</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {DEMO_LOGIN_ACCOUNTS.map((acc) => (
-                      <tr key={acc.username}>
-                        <td className="py-2.5 px-4 font-medium text-slate-900 dark:text-slate-100">
-                          {lang === 'bn' ? acc.labelBn : acc.labelEn}
-                        </td>
-                        <td className="py-2.5 px-4 font-mono text-emerald-800 dark:text-emerald-400">
-                          {acc.username}
-                        </td>
-                        <td className="py-2.5 px-4 font-mono text-slate-600 dark:text-slate-400">
-                          {acc.password}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800">
+                <div className="text-slate-500 mb-1">
+                  {lang === 'bn' ? 'সংযোগ অবস্থা' : 'Connection'}
+                </div>
+                <div className="font-bold text-emerald-800 dark:text-emerald-400">
+                  {isFirebaseConfigured
+                    ? lang === 'bn'
+                      ? 'সংযুক্ত (Configured)'
+                      : 'Configured'
+                    : lang === 'bn'
+                      ? `অনুপস্থিত (${missingFirebaseEnvVars.length})`
+                      : `Missing (${missingFirebaseEnvVars.length})`}
+                </div>
               </div>
+              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800">
+                <div className="text-slate-500 mb-1">Project ID</div>
+                <div className="font-mono font-semibold text-slate-900 dark:text-white truncate">
+                  {firebaseConfig.projectId || '—'}
+                </div>
+              </div>
+              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800">
+                <div className="text-slate-500 mb-1">Database ID</div>
+                <div className="font-mono font-semibold text-slate-900 dark:text-white truncate">
+                  {firebaseConfig.firestoreDatabaseId || '(default)'}
+                </div>
+              </div>
+              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800">
+                <div className="text-slate-500 mb-1">Super Admin Email</div>
+                <div className="font-mono font-semibold text-slate-900 dark:text-white truncate">
+                  {FIREBASE_SUPER_ADMIN_EMAIL}
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-2 text-slate-600 dark:text-slate-300 leading-relaxed">
+              <h3 className="font-bold text-slate-900 dark:text-white">
+                {lang === 'bn' ? 'ম্যানুয়াল সেটআপ চেকলিস্ট' : 'Manual Setup Checklist'}
+              </h3>
+              <ol className="list-decimal list-inside space-y-1">
+                <li>
+                  {lang === 'bn'
+                    ? 'Firebase Console → Authentication → Sign-in method থেকে Google এবং Email/Password চালু করুন।'
+                    : 'Enable Google and Email/Password in Firebase Console → Authentication → Sign-in method.'}
+                </li>
+                <li>
+                  {lang === 'bn'
+                    ? 'Firebase Console → Authentication → Settings → Authorized domains-এ আপনার Cloudflare (*.pages.dev) ও কাস্টম ডোমেইন যোগ করুন।'
+                    : 'Add your Cloudflare (*.pages.dev) and custom domains under Authorized domains in Firebase Auth.'}
+                </li>
+                <li>
+                  {lang === 'bn'
+                    ? 'রিপোজিটরির firestore.rules ফাইলটি Firebase Console → Firestore Database → Rules-এ পেস্ট করে Publish করুন।'
+                    : 'Copy firestore.rules from the repository into Firebase Console → Firestore Database → Rules and publish.'}
+                </li>
+                <li>
+                  {lang === 'bn'
+                    ? 'Cloudflare Pages → Settings → Environment variables-এ VITE_FIREBASE_* ভেরিয়েবলগুলো যুক্ত করে পুনরায় ডিপ্লয় করুন।'
+                    : 'Set all VITE_FIREBASE_* variables in Cloudflare Pages → Settings → Environment variables and redeploy.'}
+                </li>
+              </ol>
             </div>
           </div>
         </div>
@@ -4546,7 +4555,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                             />
                             {fbNewIdentifier.trim() && !fbNewIdentifier.includes('@') && (
                               <p className="mt-1 text-[10px] font-mono text-emerald-700 dark:text-emerald-400">
-                                Local Login: {normalizeLocalUsername(fbNewIdentifier)}
+                                Login Email: {normalizePortalIdentifier(fbNewIdentifier)}
                               </p>
                             )}
                           </div>

@@ -1,0 +1,446 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ============================================================
+    // Core Helpers & Tiered RBAC Identity Primitives
+    // ============================================================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedSuperAdmin() {
+      return isVerified() &&
+        request.auth.token.email is string &&
+        request.auth.token.email == 'bondhon.biniyog@gmail.com';
+    }
+
+    function userDocExists() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function currentUserDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function currentUserRole() {
+      return isBootstrappedSuperAdmin()
+        ? 'super_admin'
+        : (userDocExists() && currentUserDoc().accountStatus != 'disabled'
+            ? currentUserDoc().role
+            : 'none');
+    }
+
+    function isAdmin() {
+      return isBootstrappedSuperAdmin() ||
+        currentUserRole() in ['super_admin', 'school_admin'];
+    }
+
+    function isHead() {
+      return isAdmin() || currentUserRole() == 'head_teacher';
+    }
+
+    function isTeacher() {
+      return isHead() || currentUserRole() == 'teacher';
+    }
+
+    function isAccountant() {
+      return isHead() || currentUserRole() == 'accountant';
+    }
+
+    function isStaff() {
+      return isHead() ||
+        currentUserRole() in ['teacher', 'accountant', 'receptionist', 'staff'];
+    }
+
+    function isScanner() {
+      return isStaff() || currentUserRole() == 'scanner';
+    }
+
+    function isValidUserCreate(data, uid) {
+      return data.uid == uid &&
+        data.role is string &&
+        data.role in [
+          'super_admin', 'school_admin', 'head_teacher', 'teacher',
+          'staff', 'accountant', 'receptionist', 'student', 'parent', 'scanner'
+        ] &&
+        (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 160)) &&
+        (!('email' in data) || (data.email is string && data.email.size() <= 200));
+    }
+
+    function isValidNotice(data) {
+      return data.titleBn is string && data.titleBn.size() <= 240 &&
+        (!('titleEn' in data) || (data.titleEn is string && data.titleEn.size() <= 240)) &&
+        (!('bodyBn' in data) || (data.bodyBn is string && data.bodyBn.size() <= 5000)) &&
+        (!('bodyEn' in data) || (data.bodyEn is string && data.bodyEn.size() <= 5000)) &&
+        data.audience is string && data.audience in ['All', 'Teachers', 'Students', 'Guardians'];
+    }
+
+    function isValidBanner(data) {
+      return data.titleBn is string && data.titleBn.size() <= 200 &&
+        (!('titleEn' in data) || (data.titleEn is string && data.titleEn.size() <= 200)) &&
+        (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 1000));
+    }
+
+    function isValidMessage(data) {
+      return data.conversationId is string && data.conversationId.size() <= 128 &&
+        data.senderUid is string && data.senderUid.size() <= 128 &&
+        data.text is string && data.text.size() >= 1 && data.text.size() <= 4000;
+    }
+
+    function isValidConversation(data) {
+      return data.type is string && data.type in ['direct', 'group', 'class_broadcast'] &&
+        data.title is string && data.title.size() <= 160 &&
+        data.participantUids is list && data.participantUids.size() <= 120;
+    }
+
+    function isValidLibraryBook(data) {
+      return data.titleBn is string && data.titleBn.size() <= 240 &&
+        data.visibility is string &&
+        data.visibility in ['Public', 'All', 'Students', 'Teachers', 'Specific_Class'];
+    }
+
+    // Connection check document (read-only ping)
+    match /test/connection {
+      allow get: if true;
+      allow write: if false;
+    }
+
+    // ============================================================
+    // Users & Admin Allowlist
+    // ============================================================
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && (isAdmin() || (isSignedIn() && request.auth.uid == uid));
+      allow list: if isAdmin();
+      allow create, update, delete: if isValidId(uid) && isBootstrappedSuperAdmin();
+    }
+
+    match /users/{uid} {
+      allow get: if isValidId(uid) && (
+        isHead() ||
+        (isSignedIn() && request.auth.uid == uid)
+      );
+      allow list: if isHead();
+      allow create: if isValidId(uid) && isValidUserCreate(incoming(), uid) && (
+        isAdmin() ||
+        (isSignedIn() && request.auth.uid == uid && (
+          isBootstrappedSuperAdmin() ||
+          (incoming().role == 'student' &&
+            incoming().isPrimarySuperAdmin == false &&
+            incoming().accountStatus == 'active')
+        ))
+      );
+      allow update: if isValidId(uid) && (
+        isAdmin() ||
+        (isSignedIn() && request.auth.uid == uid &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'lastLoginAt', 'emailVerified', 'pushTokens', 'messengerId', 'updatedAt'
+          ]))
+      );
+      allow delete: if isValidId(uid) && isAdmin() && uid != request.auth.uid;
+    }
+
+    // ============================================================
+    // Public Non-PII Collections
+    // ============================================================
+    match /school_settings/{docId} {
+      allow get, list: if true;
+      allow create, update: if isValidId(docId) && isAdmin();
+      allow delete: if false;
+    }
+
+    match /school_summary/{docId} {
+      allow get, list: if true;
+      allow create, update: if isValidId(docId) && isStaff();
+      allow delete: if false;
+    }
+
+    match /home_banners/{bannerId} {
+      allow get, list: if true;
+      allow create, update: if isValidId(bannerId) && isStaff() && isValidBanner(incoming());
+      allow delete: if isValidId(bannerId) && isHead();
+    }
+
+    match /notices/{noticeId} {
+      allow get: if isValidId(noticeId) && (
+        existing().audience == 'All' ||
+        isStaff() ||
+        (isSignedIn() && existing().audience in ['All', 'Students', 'Guardians'])
+      );
+      allow list: if existing().audience == 'All' ||
+        isStaff() ||
+        (isSignedIn() && existing().audience in ['All', 'Students', 'Guardians']);
+      allow create, update: if isValidId(noticeId) && isStaff() && isValidNotice(incoming());
+      allow delete: if isValidId(noticeId) && isHead();
+    }
+
+    match /student_public_profiles/{studentId} {
+      allow get, list: if true;
+      allow create, update, delete: if isValidId(studentId) && isStaff();
+    }
+
+    match /teacher_public_profiles/{teacherId} {
+      allow get, list: if true;
+      allow create, update, delete: if isValidId(teacherId) && isHead();
+    }
+
+    match /library_books/{bookId} {
+      allow get: if isValidId(bookId) && (
+        (existing().published == true && existing().visibility == 'Public') ||
+        isStaff() ||
+        (isSignedIn() && existing().published == true)
+      );
+      allow list: if (existing().published == true && existing().visibility == 'Public') ||
+        isStaff() ||
+        (isSignedIn() && existing().published == true);
+      allow create, update: if isValidId(bookId) && isStaff() && isValidLibraryBook(incoming());
+      allow delete: if isValidId(bookId) && isHead();
+    }
+
+    // ============================================================
+    // Private School Records (Strict PII & RBAC Protection)
+    // ============================================================
+    match /students/{studentId} {
+      allow get: if isValidId(studentId) && (
+        isStaff() ||
+        (isSignedIn() && (existing().ownerUid == request.auth.uid || existing().parentUid == request.auth.uid))
+      );
+      allow list: if isStaff() ||
+        (isSignedIn() && (existing().ownerUid == request.auth.uid || existing().parentUid == request.auth.uid));
+      allow create, update: if isValidId(studentId) && isStaff();
+      allow delete: if isValidId(studentId) && isAdmin();
+    }
+
+    match /teachers/{teacherId} {
+      allow get: if isValidId(teacherId) && (
+        isHead() ||
+        (isSignedIn() && existing().ownerUid == request.auth.uid)
+      );
+      allow list: if isHead() || (isSignedIn() && existing().ownerUid == request.auth.uid);
+      allow create, update: if isValidId(teacherId) && isHead();
+      allow delete: if isValidId(teacherId) && isAdmin();
+    }
+
+    match /attendance_events/{eventId} {
+      allow get: if isValidId(eventId) && (
+        isScanner() ||
+        (isSignedIn() && (existing().ownerUid == request.auth.uid || existing().parentUid == request.auth.uid))
+      );
+      allow list: if isScanner() ||
+        (isSignedIn() && (existing().ownerUid == request.auth.uid || existing().parentUid == request.auth.uid));
+      allow create, update: if isValidId(eventId) && isScanner();
+      allow delete: if isValidId(eventId) && isAdmin();
+    }
+
+    match /daily_evaluations/{evalId} {
+      allow get: if isValidId(evalId) && (
+        isStaff() ||
+        (isSignedIn() && (existing().ownerUid == request.auth.uid || existing().parentUid == request.auth.uid))
+      );
+      allow list: if isStaff() ||
+        (isSignedIn() && (existing().ownerUid == request.auth.uid || existing().parentUid == request.auth.uid));
+      allow create, update: if isValidId(evalId) && isStaff();
+      allow delete: if isValidId(evalId) && isAdmin();
+    }
+
+    match /exam_marks/{markId} {
+      allow get: if isValidId(markId) && (
+        isTeacher() ||
+        (isSignedIn() && existing().published == true &&
+          (existing().ownerUid == request.auth.uid || existing().parentUid == request.auth.uid))
+      );
+      allow list: if isTeacher() ||
+        (isSignedIn() && existing().published == true &&
+          (existing().ownerUid == request.auth.uid || existing().parentUid == request.auth.uid));
+      allow create, update: if isValidId(markId) && isTeacher();
+      allow delete: if isValidId(markId) && isHead();
+    }
+
+    match /student_fees/{feeId} {
+      allow get: if isValidId(feeId) && (
+        isAccountant() ||
+        currentUserRole() == 'receptionist' ||
+        (isSignedIn() && (existing().ownerUid == request.auth.uid || existing().parentUid == request.auth.uid))
+      );
+      allow list: if isAccountant() ||
+        currentUserRole() == 'receptionist' ||
+        (isSignedIn() && (existing().ownerUid == request.auth.uid || existing().parentUid == request.auth.uid));
+      allow create, update: if isValidId(feeId) && (isAccountant() || currentUserRole() == 'receptionist');
+      allow delete: if isValidId(feeId) && isAdmin();
+    }
+
+    match /finance_ledger/{entryId} {
+      allow get, list: if isAccountant();
+      allow create, update: if isValidId(entryId) && isAccountant();
+      allow delete: if isValidId(entryId) && isAdmin();
+    }
+
+    match /qr_tokens/{tokenId} {
+      allow get: if isValidId(tokenId) && (isScanner() || (isSignedIn() && existing().ownerUid == request.auth.uid));
+      allow list: if isScanner() || (isSignedIn() && existing().ownerUid == request.auth.uid);
+      allow create, update: if isValidId(tokenId) && isStaff();
+      allow delete: if isValidId(tokenId) && isAdmin();
+    }
+
+    match /scanner_devices/{scannerId} {
+      allow get, list: if isScanner();
+      allow create, update, delete: if isValidId(scannerId) && isAdmin();
+    }
+
+    match /audit_logs/{logId} {
+      allow get, list: if isHead();
+      allow create: if isValidId(logId) && isSignedIn();
+      allow update, delete: if false;
+    }
+
+    match /deletion_history/{docId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(docId) && isAdmin();
+      allow update, delete: if false;
+    }
+
+    // ============================================================
+    // Messenger, Notifications & Preferences
+    // ============================================================
+    match /conversations/{conversationId} {
+      allow get: if isValidId(conversationId) && (
+        isHead() ||
+        (isSignedIn() && request.auth.uid in existing().participantUids)
+      );
+      allow list: if isHead() || (isSignedIn() && request.auth.uid in existing().participantUids);
+      allow create: if isValidId(conversationId) && isSignedIn() &&
+        isValidConversation(incoming()) &&
+        request.auth.uid in incoming().participantUids;
+      allow update: if isValidId(conversationId) && isSignedIn() &&
+        (isHead() || request.auth.uid in existing().participantUids);
+      allow delete: if isValidId(conversationId) && isAdmin();
+    }
+
+    match /messenger_messages/{messageId} {
+      allow get: if isValidId(messageId) && (
+        isHead() ||
+        (isSignedIn() && existing().senderUid == request.auth.uid)
+      );
+      allow list: if isHead() ||
+        (isSignedIn() && existing().senderUid == request.auth.uid);
+      allow create: if isValidId(messageId) && isSignedIn() &&
+        isValidMessage(incoming()) &&
+        incoming().senderUid == request.auth.uid;
+      allow update: if isValidId(messageId) && isHead();
+      allow delete: if isValidId(messageId) && isAdmin();
+    }
+
+    match /group_members/{memberId} {
+      allow get, list: if isHead() || (isSignedIn() && existing().userUid == request.auth.uid);
+      allow create: if isValidId(memberId) && isSignedIn();
+      allow update, delete: if isValidId(memberId) && (isHead() || (isSignedIn() && existing().userUid == request.auth.uid));
+    }
+
+    match /class_broadcasts/{broadcastId} {
+      allow get, list: if isHead() ||
+        (isSignedIn() && (existing().senderUid == request.auth.uid || request.auth.uid in existing().recipientUids));
+      allow create: if isValidId(broadcastId) && isStaff();
+      allow update, delete: if isValidId(broadcastId) && isAdmin();
+    }
+
+    match /school_announcements/{announcementId} {
+      allow get, list: if isHead() ||
+        (isSignedIn() && request.auth.uid in existing().recipientUids);
+      allow create, update, delete: if isValidId(announcementId) && isHead();
+    }
+
+    match /user_notifications/{notificationId} {
+      allow get, list: if isHead() || (isSignedIn() && existing().recipientUid == request.auth.uid);
+      allow create: if isValidId(notificationId) && isStaff();
+      allow update: if isValidId(notificationId) && (
+        isHead() ||
+        (isSignedIn() && existing().recipientUid == request.auth.uid &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['read', 'readAt', 'popupDismissed']))
+      );
+      allow delete: if isValidId(notificationId) && isAdmin();
+    }
+
+    match /notification_preferences/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && request.auth.uid == uid;
+      allow create, update: if isValidId(uid) && isSignedIn() && request.auth.uid == uid;
+      allow list, delete: if false;
+    }
+
+    match /blocked_users/{blockId} {
+      allow get, list: if isSignedIn() && existing().blockerUid == request.auth.uid;
+      allow create: if isValidId(blockId) && isSignedIn() && incoming().blockerUid == request.auth.uid;
+      allow update, delete: if isValidId(blockId) && isSignedIn() && existing().blockerUid == request.auth.uid;
+    }
+
+    match /message_mute_settings/{muteId} {
+      allow get, list: if isSignedIn() && existing().ownerUid == request.auth.uid;
+      allow create: if isValidId(muteId) && isSignedIn() && incoming().ownerUid == request.auth.uid;
+      allow update, delete: if isValidId(muteId) && isSignedIn() && existing().ownerUid == request.auth.uid;
+    }
+
+    match /device_tokens/{tokenId} {
+      allow get, list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
+      allow create, update: if isValidId(tokenId) && isSignedIn() && incoming().uid == request.auth.uid;
+      allow delete: if isValidId(tokenId) && isSignedIn() && existing().uid == request.auth.uid;
+    }
+
+    match /message_delivery_logs/{logId} {
+      allow get, list: if isStaff();
+      allow create, update: if isValidId(logId) && isStaff();
+      allow delete: if isValidId(logId) && isAdmin();
+    }
+
+    match /messages/{msgId} {
+      allow get, list: if isHead() ||
+        (isSignedIn() && (existing().senderUid == request.auth.uid || existing().recipientUid == request.auth.uid)) ||
+        (isStaff() && existing().recipientType == 'all_staff');
+      allow create: if isValidId(msgId) && isSignedIn() && incoming().senderUid == request.auth.uid;
+      allow update, delete: if isValidId(msgId) && isHead();
+    }
+
+    match /notification_queue/{notifId} {
+      allow get, list: if isStaff() ||
+        (isSignedIn() && (existing().ownerUid == request.auth.uid || existing().parentUid == request.auth.uid));
+      allow create, update: if isValidId(notifId) && isStaff();
+      allow delete: if isValidId(notifId) && isAdmin();
+    }
+
+    match /guardian_messenger/{psid} {
+      allow get, list: if isStaff();
+      allow create, update: if isValidId(psid) && isStaff();
+      allow delete: if isValidId(psid) && isAdmin();
+    }
+
+    match /messenger_logs/{logId} {
+      allow get, list: if isHead();
+      allow create: if isValidId(logId) && isStaff();
+      allow update, delete: if false;
+    }
+
+    match /messenger_settings/{docId} {
+      allow get, list: if isHead();
+      allow create, update: if isValidId(docId) && isAdmin();
+      allow delete: if false;
+    }
+  }
+}

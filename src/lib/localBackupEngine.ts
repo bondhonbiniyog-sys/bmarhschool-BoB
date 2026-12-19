@@ -1,16 +1,16 @@
 import {
+  auth,
   collection,
+  db,
   doc,
   getDoc,
   getDocs,
-  localAuth as auth,
-  localDb as db,
   orderBy,
   query,
+  reauthenticateCurrentUser,
   serverTimestamp,
-  verifyCurrentLocalPassword,
   writeBatch,
-} from './localStore';
+} from './firebase';
 import { openDB } from 'idb';
 import JSZip from 'jszip';
 import type {
@@ -623,7 +623,7 @@ export async function restoreFromLocalZipFile(options: {
     throw new Error('Local login required to restore backups.');
   }
 
-  await verifyCurrentLocalPassword(password);
+  await reauthenticateCurrentUser(password);
 
   let safetyBackup: LocalBackupRunResult | undefined;
   if (options.takeSafetyBackupFirst !== false) {
@@ -840,7 +840,7 @@ export async function executeVerifiedYearMonthDelete(options: {
   if (options.confirmText.trim().toUpperCase() !== 'DELETE') {
     throw new Error('Confirmation text must be exactly DELETE.');
   }
-  await verifyCurrentLocalPassword(options.password);
+  await reauthenticateCurrentUser(options.password);
 
   const deletedCounts: Record<string, number> = {};
   let totalDeleted = 0;

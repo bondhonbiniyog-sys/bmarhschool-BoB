@@ -25,7 +25,7 @@ import {
   previewAnnouncementRecipients,
   retryDeliveryLog,
   sendOfficialAnnouncement,
-} from '../../lib/localMessenger';
+} from '../../lib/firestoreMessenger';
 import type {
   AnnouncementAudienceType,
   CentralMessengerBootstrapResponse,
