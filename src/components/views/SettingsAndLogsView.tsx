@@ -928,11 +928,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     setStatusMessage(null);
     try {
       await reauthenticateCurrentUser(reauthPass);
-      const nextHistory = saveClientFirebaseConfig(
-        fbForm,
-        user.email || user.uid,
-        `Switched active Firebase project to ${fbForm.projectId.trim()}`
-      );
+      const nextHistory = saveClientFirebaseConfig(fbForm, user.email || user.uid);
       setFbHistory(nextHistory);
 
       if (db && isFirebaseConfigured) {
@@ -994,16 +990,15 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     setStatusMessage(null);
     try {
       await reauthenticateCurrentUser(reauthPass);
-      const res = rollbackClientFirebaseConfig(snapshotId, user.email || user.uid);
-      if (!res) throw new Error('Snapshot not found for rollback.');
-      setFbHistory(res.history);
+      const restored = rollbackClientFirebaseConfig(snapshotId, user.email || user.uid);
+      setFbHistory(getClientFirebaseHistory());
       if (db && isFirebaseConfigured) {
         const batch = writeBatch(db);
         batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
           action: 'ROLLBACK_FIREBASE_CONFIG',
           module: 'firebase_config',
-          targetId: res.restored.projectId,
-          summary: `Rolled back Firebase project to ${res.restored.projectId}`,
+          targetId: restored.projectId,
+          summary: `Rolled back Firebase project to ${restored.projectId}`,
           actorUid: user.uid,
           actorEmail: user.email,
           actorRole: user.role,
@@ -1019,26 +1014,28 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
 
   const handleRollbackFirebase = (snapshot: ClientFirebaseConfigSnapshot) => {
     if (!canManageSystem) return;
-    openSuperAdminReauthModal({
-      title:
-        lang === 'bn'
-          ? 'আগের Firebase কনফিগারেশনে ফিরে যান (Rollback)'
-          : 'Rollback to Previous Firebase Configuration',
-      description:
-        lang === 'bn'
-          ? `প্রজেক্ট "${snapshot.projectId}" (DB: ${snapshot.firestoreDatabaseId || '(default)'}) পুনরুদ্ধার করতে Super Admin পাসওয়ার্ড নিশ্চিত করুন।`
-          : `Confirm your Super Admin password to restore "${snapshot.projectId}" (DB: ${snapshot.firestoreDatabaseId || '(default)'}).`,
-      confirmLabel: lang === 'bn' ? 'যাচাই ও Rollback করুন' : 'Verify & Rollback',
-      onConfirm: (pass) => executeRollbackFirebase(snapshot.id, pass),
-    });
-  };
+      const projectIdLabel = snapshot.config.projectId;
+      const dbIdLabel = snapshot.config.firestoreDatabaseId || '(default)';
+      openSuperAdminReauthModal({
+        title:
+          lang === 'bn'
+            ? 'আগের Firebase কনফিগারেশনে ফিরে যান (Rollback)'
+            : 'Rollback to Previous Firebase Configuration',
+        description:
+          lang === 'bn'
+            ? `প্রজেক্ট "${projectIdLabel}" (DB: ${dbIdLabel}) পুনরুদ্ধার করতে Super Admin পাসওয়ার্ড নিশ্চিত করুন।`
+            : `Confirm your Super Admin password to restore "${projectIdLabel}" (DB: ${dbIdLabel}).`,
+        confirmLabel: lang === 'bn' ? 'যাচাই ও Rollback করুন' : 'Verify & Rollback',
+        onConfirm: (pass) => executeRollbackFirebase(snapshot.id, pass),
+      });
+    };
 
-  const executeResetFirebase = async (reauthPass: string) => {
-    setSaving(true);
-    try {
-      await reauthenticateCurrentUser(reauthPass);
-      const nextHistory = clearClientFirebaseConfig(user.email || user.uid);
-      setFbHistory(nextHistory);
+    const executeResetFirebase = async (reauthPass: string) => {
+      setSaving(true);
+      try {
+        await reauthenticateCurrentUser(reauthPass);
+        clearClientFirebaseConfig();
+        setFbHistory(getClientFirebaseHistory());
       if (db && isFirebaseConfigured) {
         const batch = writeBatch(db);
         batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
@@ -3797,13 +3794,13 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                     <div className="space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-mono font-bold text-slate-900 dark:text-white">
-                          {snap.projectId}
+                          {snap.config.projectId}
                         </span>
                         <span className="font-mono text-[11px] text-slate-500">
-                          DB: {snap.firestoreDatabaseId || '(default)'}
+                          DB: {snap.config.firestoreDatabaseId || '(default)'}
                         </span>
                         <span className="font-mono text-[11px] text-slate-400">
-                          Key: {snap.apiKeyMasked}
+                          Key: {snap.config.apiKey ? `${snap.config.apiKey.slice(0, 6)}...` : '—'}
                         </span>
                         {idx === 0 && (
                           <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
@@ -3812,8 +3809,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                         )}
                       </div>
                       <div className="text-[11px] text-slate-500">
-                        {snap.reason} · {snap.savedBy || 'Super Admin'} ·{' '}
-                        {snap.savedAt ? new Date(snap.savedAt).toLocaleString() : ''}
+                        {snap.actorEmail || 'Super Admin'} ·{' '}
+                        {snap.createdAt ? new Date(snap.createdAt).toLocaleString() : ''}
                       </div>
                     </div>
                     <button

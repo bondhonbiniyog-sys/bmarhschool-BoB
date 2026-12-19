@@ -1632,7 +1632,6 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
                     guardianName: '',
                     guardianRelation: '',
                     guardianPhone: '',
-                    guardianWhatsapp: '',
                     guardianOptIn: true,
                     admissionDate: '',
                     status: 'Active',
